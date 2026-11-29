@@ -319,10 +319,16 @@ static int rpmh_enable_ldoc2(uint32_t *out_addr, uint32_t *out_st) {
     volatile uint32_t *rsc = (volatile uint32_t *)MmMapIoSpaceEx(pa, 0x10000, PAGE_READWRITE | PAGE_NOCACHE);
     if (!rsc) return -12;
 
-    uint32_t t = 0x0D00u; /* Active TCS 0 */
-    for (int i = 0; i < 10000; i++) {
-        if (mmio_rd32(rsc, t + 0x18u) & 1u) break;
+    uint32_t t = 0x0D00u + 0x2A0u; /* Active TCS 1 (avoid colliding with qcpep on TCS 0) */
+    int idle = 0;
+    for (int i = 0; i < 2000; i++) {
+        if (mmio_rd32(rsc, t + 0x18u) & 1u) { idle = 1; break; }
         drv_delay_us(NULL, 10);
+    }
+    if (!idle) {
+        *out_st = mmio_rd32(rsc, t + 0x18u);
+        MmUnmapIoSpace((PVOID)rsc, 0x10000);
+        return -16; /* EBUSY */
     }
     uint32_t ctrl = mmio_rd32(rsc, t + 0x14u);
     ctrl &= ~(1u << 16);
@@ -348,7 +354,7 @@ static int rpmh_enable_ldoc2(uint32_t *out_addr, uint32_t *out_st) {
         if (st & 1u) { done = 1; break; }
         drv_delay_us(NULL, 10);
     }
-    mmio_wr32(rsc, t + 0x08u, 1u); /* IRQ_CLEAR TCS 0 */
+    mmio_wr32(rsc, 0x0D00u + 0x08u, 2u); /* IRQ_CLEAR TCS 1 */
     *out_st = st;
     MmUnmapIoSpace((PVOID)rsc, 0x10000);
     return done ? 0 : -110;
@@ -471,20 +477,6 @@ static void odin_touch_thread(PVOID ctx) {
     /* Main touch polling loop (8ms = 125 Hz) */
     uint8_t raw[FTS_EVENT_SIZE * MAX_CONTACTS];
     while (!ext->StopThread) {
-        {
-            static const uint32_t snap_ticks[] = { 0, 125, 250, 375, 500, 625, 750, 875, 1000, 1250, 1875, 2500, 3750, 7500 };
-            for (unsigned si = 0; si < sizeof(snap_ticks) / sizeof(snap_ticks[0]); si++) {
-                if (usb_ticks == snap_ticks[si]) disp_snapshot(si);
-            }
-            if ((usb_ticks % 62u) == 0u) {
-                static const WCHAR hb_path[] = L"\\SystemRoot\\odinhb.log";
-                char hb[32];
-                int h = fmt_str(hb, "tick=");
-                h += fmt_int(hb + h, (int)usb_ticks);
-                hb[h++] = '\r'; hb[h++] = '\n';
-                write_diag_file(hb_path, hb, (ULONG)h);
-            }
-        }
         if (usb && (usb_ticks == 0 || usb_ticks == 2500)) {
             char ubuf[256];
             int q = 0;
@@ -522,19 +514,24 @@ static void odin_touch_thread(PVOID ctx) {
             const uint8_t *ev = raw + (unsigned)i * FTS_EVENT_SIZE;
             uint8_t ev_id = ev[0];
             if (ev_id == FTS_EVT_NOEVENT) break;
-            uint8_t kind = ev_id & 0xF0u;
-            if (kind == 0x10u || kind == 0x20u || kind == 0x30u) {
+            if (ev_id == FTS_EVT_ENTER_POINT || ev_id == FTS_EVT_MOTION_POINT || ev_id == FTS_EVT_LEAVE_POINT) {
                 struct fts_touch pt;
-                if (fts_decode_point(ev, &pt) == FTS_OK && pt.id < MAX_CONTACTS) {
-                    if (kind == 0x30u) {
-                        ext->Slots[pt.id].Active = 0;
+                if (fts_decode_point(ev, &pt) == FTS_OK && pt.id < MAX_CONTACTS &&
+                    (pt.type == FTS_TOUCH_FINGER || ev_id == FTS_EVT_LEAVE_POINT)) {
+                    if (ev_id == FTS_EVT_LEAVE_POINT) {
+                        if (ext->Slots[pt.id].Active) {
+                            ext->Slots[pt.id].Active = 0;
+                            dirty = 1;
+                        }
                     } else {
+                        uint32_t cx = pt.x > 10799u ? 10799u : pt.x;
+                        uint32_t cy = pt.y > 23999u ? 23999u : pt.y;
                         ext->Slots[pt.id].Active = 1;
                         ext->Slots[pt.id].WasDown = 1;
-                        ext->Slots[pt.id].X = (USHORT)pt.x;
-                        ext->Slots[pt.id].Y = (USHORT)pt.y;
+                        ext->Slots[pt.id].X = (USHORT)cx;
+                        ext->Slots[pt.id].Y = (USHORT)cy;
+                        dirty = 1;
                     }
-                    dirty = 1;
                 }
             }
         }

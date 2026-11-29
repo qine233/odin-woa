@@ -1,0 +1,35 @@
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = OdinTouchInitDxe
+  FILE_GUID                      = 7C4F9B21-6E3A-4D88-9F12-3B8E5C1A0D44
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = OdinTouchInitDxeEntry
+
+[Sources]
+  OdinTouchInitDxe.c
+  OdinClocks.c
+  OdinTouchBus.c
+  FtsProtocol.c
+  GeniSpi.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  IoLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+
+[Guids]
+  gEfiEventReadyToBootGuid
+
+[Depex]
+  gEfiMetronomeArchProtocolGuid AND gEfiTimerArchProtocolGuid AND gEfiGraphicsOutputProtocolGuid
+
+[BuildOptions]
+  CLANGPDB:*_*_AARCH64_CC_FLAGS = -Wno-unused-function -Wno-unused-variable -Wno-unused-const-variable -Wno-sign-compare -Wno-missing-braces

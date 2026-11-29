@@ -63,3 +63,8 @@
 43. 诊断镜像启动后立即及等待约 45 秒后检查主机 USB，均未出现新 USB 枚举；`fastboot devices` 与 `adb devices` 均为空。该结果说明“仅禁用 DWC3/PHY 复位块”不足以恢复枚举，但仍需回收诊断启动后的 T20 日志比较端口状态。
 44. 当前设备已离开 recovery 且 USB 不通，无法通过 ADB 回收日志。下一步需由用户长按电源键 + 音量上键重启到 recovery，再只读提取本次诊断启动留下的 Windows 日志。
 45. 诊断镜像已独立保存后，从构建前备份恢复 `OdinTouchInitDxe.c` 与 `odin.dsc`，避免后续构建误用 `#if 0` 或强制 Windows ACPI。恢复后的 `OdinTouchInitDxe.c` SHA-256 回到基线 `c8d50f8c34dc9208f80436ca4b4ead5e533f4b8f1d6e2d037b3f0c2d020394b0`。
+46. 用户实测诊断镜像进入 Windows 后蓝屏 `INACCESSIBLE_BOOT_DEVICE`。该结果表示诊断启动未成功，不能作为 USB 修复有效或无效的证据；下一步先用未修改基线镜像执行同样的 `fastboot boot` 对照，排除 RAM 启动方式或打包差异。
+47. 设备回到 recovery 后只读提取诊断启动日志。`odinusb.log` 仍为 `T20 snps=33313130 gctl=00101005 u2=00102400 u3=0b081402 hs=00000000 gen=00000004 cmd=00002005 sts=00000000 p1=000002a0 p2=0e0002a0`，与基线 T20 完全一致；`odintouch.log` 也与基线一致。目录中未找到 `odinhb.log`。
+48. 使用基线 FD `39088a33da5d90194f1450684f3e3214077a7b60600f7fa9b743a3bdb4b24358`、同一 BootShim 和同一 DTB 打包对照镜像，SHA-256 `e57f551e626262240eadbb7c24b867054e5f870ae63ae37e3c66362d33e89e5b`。
+49. 对照镜像已通过 `fastboot boot` 临时启动，未写入分区；等待约 45 秒后主机仍无 USB 枚举。对照是否同样出现 `INACCESSIBLE_BOOT_DEVICE` 需以设备屏幕结果为准。
+50. 用户确认基线对照镜像也出现同样的 `INACCESSIBLE_BOOT_DEVICE` 蓝屏，并提供屏幕照片。因此两次 RAM 启动的蓝屏与“禁用 DWC3/PHY 复位块”无关；下一步读取当前 `boot_a` 的实际内容，与基线 FD 打包镜像、诊断镜像比较。

@@ -213,8 +213,8 @@ bootstatuspolicy ignoreallfailures
 | 诊断 FD SHA-256 | `29bfd69caa71d6a538e4b16c00cf1574f64283821b66927c1894c2e896a51938` |
 | 诊断 boot.img SHA-256 | `f6f79a3d368f2d30019d35d3080729e73a72b4927460f84673add4cef0c22d5e` |
 | 启动方式 | `fastboot boot`，未写入任何分区 |
-| 结果 | 镜像加载成功；等待 Windows 启动后主机侧仍无 USB 枚举 |
-| 结论边界 | 只能说明“仅禁用该复位块”不足以恢复枚举；尚需比较诊断启动后的 T20 PORTSC，不能直接判定该块无关 |
+| 结果 | 镜像加载成功；用户实测进入 Windows 后蓝屏 `INACCESSIBLE_BOOT_DEVICE`，主机侧仍无 USB 枚举 |
+| 结论边界 | 诊断启动未成功，不能判断禁用复位块是否修复 USB；需先用未修改基线镜像做同样的 `fastboot boot` 对照，排除 RAM 启动方式或打包差异 |
 
 ## 5. 下一轮 USB 排查顺序
 
