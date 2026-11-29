@@ -1,0 +1,25 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+  MmMapIoSpaceEx
+  MmUnmapIoSpace
+  KeStallExecutionProcessor
+  KeDelayExecutionThread
+  PsCreateSystemThread
+  PsTerminateSystemThread
+  ExAllocatePool2
+  ExFreePool
+  IofCompleteRequest
+  IofCallDriver
+  KeInitializeEvent
+  KeSetEvent
+  KeWaitForSingleObject
+  KeInitializeSpinLock
+  KeAcquireSpinLockRaiseToDpc
+  KeReleaseSpinLock
+  ObReferenceObjectByHandle
+  ObfDereferenceObject
+  ZwClose
+  ZwCreateFile
+  ZwWriteFile
+  RtlInitUnicodeString
+  DbgPrintEx

@@ -1,0 +1,43 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %Mfg%
+DriverVer   = 11/29/2026,1.0.0.1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+odintouch.sys = 1,,
+
+[Manufacturer]
+%Mfg% = Standard,NTARM64
+
+[Standard.NTARM64]
+%DeviceDesc% = OdinTouch_Inst, ACPI\ODIN0001
+
+[OdinTouch_Inst.NT]
+CopyFiles = OdinTouch_CopyFiles
+
+[OdinTouch_CopyFiles]
+odintouch.sys
+
+[OdinTouch_Inst.NT.Services]
+AddService = odintouch, 0x00000002, OdinTouch_Service_Inst
+
+[OdinTouch_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %12%\odintouch.sys
+
+[Strings]
+Mfg         = "Xiaomi MIX 4 WoA"
+DiskName    = "Odin Touch Driver Disk"
+DeviceDesc  = "Xiaomi MIX 4 ST FingerTipS SPI Touchscreen"
+ServiceDesc = "Odin ST FTS SPI HID Touch Driver"
