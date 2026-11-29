@@ -41,3 +41,6 @@
 24. 二次只读复核确认：QEMU 日志最多证明 UEFI 到 Windows Boot Manager 的引导推进，不能证明真机触摸/USB 成功；目录中没有已回收的 `odinusb.log`。
 25. 暂存检查发现 Markdown 行尾双空格和 Git 将 CMD 的 CRLF 视为尾随空白；新增 `.gitattributes` 固定 CMD/INI 为 CRLF、其他文本为 LF，并清除 Markdown 行尾双空格。没有把 Windows 脚本错误转换成 LF。
 26. 准备创建私有 GitHub 仓库 `qine233/odin-woa`，仅提交上述文本白名单；发布后以远端 URL、提交 SHA 和 tag 为最终凭证。
+27. 已创建私有仓库 `https://github.com/qine233/odin-woa`。
+28. 首次发布提交 `9400030`，annotated tag `v0.1.0`；`main` 与标签均已推送成功。
+29. 将上述实际发布结果补入日志后再次提交，保证交接文档也记录已完成的上传动作。
