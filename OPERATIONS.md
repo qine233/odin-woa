@@ -44,3 +44,22 @@
 27. 已创建私有仓库 `https://github.com/qine233/odin-woa`。
 28. 首次发布提交 `9400030`，annotated tag `v0.1.0`；`main` 与标签均已推送成功。
 29. 将上述实际发布结果补入日志后再次提交，保证交接文档也记录已完成的上传动作。
+
+### USB 真机日志取证与诊断构建
+
+30. 通过 recovery ADB 只读确认 Android 侧 USB peripheral 正常：UDC 为 `configured`、`current_speed=high-speed`、role 为 `device`，`msm-dwc3` 已绑定。该结果只作为基线，不能证明 Windows host 路径正常。
+31. 修复临时 NTFS 只读解析器，正确处理 `$MFT` 无 attribute list、resident 文件、多 extent runlist 和跨 runlist 读取；从 Windows 分区提取 `odinusb.log`、`odintouch.log` 与完整的 `INF/setupapi.dev.log`。没有写入 Windows 分区。
+32. `setupapi.dev.log` 显示 `ACPI\PNP0D10\0` 已由 `usbxhci.inf` 启动，`USB\ROOT_HUB30` 已由 `usbhub3.inf` 启动；`ACPI\QCOM1A8B\0` 已配置 `urssynopsys.inf` / `UrsSynopsys`。因此不能把故障归为通用 xHCI 驱动完全未启动。
+33. 按 `XhciReg.h` 重新解码 T20：`p1=0x000002a0`、`p2=0x0e0002a0` 均为 PP=1、PLS=RxDetect、CCS=0、PED=0；p2 另有 WRC/PEC/CSC，没有 LWS。此前“端口已连接但停在 Reset”的判读不准确，当前证据是控制器已运行但未检测到设备连接。
+34. 核对活跃 UEFI 源码与产物：当前 DEBUG FD 哈希为 `39088a33...b24358`，与已发布的 Windows ACPI DEBUG 变体一致；`OdinTouchInitDxe` 在 APRIORI 中排在 `XhciDxe`、`UsbBusDxe`、`UsbConfigDxe` 之后，却仍执行 DWC3 core、USB2/3 PHY 软复位并切 Host。
+35. 只读对照确认：完整 HS PHY/regulator 初始化代码存在于未启用的 `OdinBootMemoryDxe`；当前镜像只有 Touch 驱动中的软复位块。Windows MTP ACPI 的 `USB0.PHYC` 返回空包，Surface Duo 2 同 SoC 参考则包含 PHY 配置；这是后续需要验证的差异。
+36. 开始单变量诊断构建：临时将 `USE_WINDOWS_ACPI` 保持为 1，仅在 `OdinTouchInitDxe.c` 用 `#if 0` 禁用 DWC3/PHY 复位块，保留触摸初始化与 ReadyToBoot VBUS 回调。修改前源码、DSC 和基线 FD 已备份到 `/tmp`。
+37. 第一次直接调用 `build_uefi.py` 因 PATH 缺少 `llvm-objcopy` 失败；第二次因未加载 UniXNU profile 的 BaseTools/外部依赖失败。未生成有效诊断镜像，随后改用仓库内 `build-uefi.sh` 并显式设置 `UNIXNU_ODIN_ROOT` 与 `WOA_OUT` 重试。
+38. 诊断 FD 构建成功，但打包阶段因脚本硬编码的 `UniXNU-odin/facts/live.dtb` 不存在而失败。核对既有可启动镜像后确认实际使用的是 `UniXNU-odin/build/odin/odin.dtb`，大小 `476052`，SHA-256 `48cc079cdf347a7281a9c819f3857f4a1e46e9e7155715faece78736460d2696`。
+39. 使用同款 DTB 手动完成诊断镜像打包。诊断 FD SHA-256 为 `29bfd69caa71d6a538e4b16c00cf1574f64283821b66927c1894c2e896a51938`，boot.img SHA-256 为 `f6f79a3d368f2d30019d35d3080729e73a72b4927460f84673add4cef0c22d5e`。
+40. 校验 Android boot header v1：kernel `1528166` bytes、空 ramdisk、page size `4096`；解压后 FD 为 `2097152` bytes，尾部 DTB 大小与 SHA-256 均和真机基线一致。
+41. 用户明确要求“不用写入，只用 ram 启动”。设备先在 recovery ADB 模式，序列号 `11b5d7c3`；执行 `adb reboot bootloader` 后确认 fastboot 设备为 `11b5d7c3`、产品 `odin`、当前槽位 `a`。
+42. 使用 `fastboot boot /tmp/odin-usb-diag/uefi-odin-woa-DEBUG.img` 临时启动诊断镜像。fastboot 返回发送与启动成功，没有执行任何 flash 或分区写入。
+43. 诊断镜像启动后立即及等待约 45 秒后检查主机 USB，均未出现新 USB 枚举；`fastboot devices` 与 `adb devices` 均为空。该结果说明“仅禁用 DWC3/PHY 复位块”不足以恢复枚举，但仍需回收诊断启动后的 T20 日志比较端口状态。
+44. 当前设备已离开 recovery 且 USB 不通，无法通过 ADB 回收日志。下一步需由用户长按电源键 + 音量上键重启到 recovery，再只读提取本次诊断启动留下的 Windows 日志。
+45. 诊断镜像已独立保存后，从构建前备份恢复 `OdinTouchInitDxe.c` 与 `odin.dsc`，避免后续构建误用 `#if 0` 或强制 Windows ACPI。恢复后的 `OdinTouchInitDxe.c` SHA-256 回到基线 `c8d50f8c34dc9208f80436ca4b4ead5e533f4b8f1d6e2d037b3f0c2d020394b0`。

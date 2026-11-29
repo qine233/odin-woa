@@ -13,12 +13,12 @@
 |---|---|---|
 | Windows 启动 | 用户实测可用 | 本轮没有重新刷机或启动验证；没有保存本次真机启动日志 |
 | 触摸 | 用户实测可用 | `odintouch` 是原生 ARM64 WDM/HID minidriver，ACPI ID 为 `ACPI\ODIN0001` |
-| USB | 用户实测不可用 | 当前主任务；目录中没有找到已回收的 `odinusb.log` 真机结果 |
-| UEFI | 已有可构建脚本和 DEBUG 镜像 | 本轮只做静态检查，没有重编或上机 |
+| USB | 用户实测不可用 | 已取回真机 `odinusb.log`、`odintouch.log` 与 `setupapi.dev.log`；xHCI/根集线器已启动，但 PORTSC 显示 CCS=0、PLS=RxDetect |
+| UEFI | 已有可构建脚本和 DEBUG 镜像 | 已核对活跃镜像使用 Windows ACPI 变体；禁用 DWC3/PHY 复位的单变量诊断镜像已通过 `fastboot boot` 临时启动，主机侧仍未出现 USB 枚举 |
 | Windows 镜像 | 已有 QEMU 离线部署工作目录 | QEMU 成功不能证明真机 USB 正常 |
 | 本仓库 | 只保存源码、脚本、配置和交接文档 | 不包含 Windows、厂商驱动、签名密钥、磁盘镜像或设备备份 |
 
-**下一轮第一件事**：从 Windows 取回 `C:\Windows\SystemRoot\odinusb.log` 与 `C:\Windows\SystemRoot\odintouch.log`。不要先改 USB 控制器，先确认现有诊断到底记录了什么。
+**下一轮第一件事**：将设备重启到 recovery，取回本次诊断启动留下的 `C:\Windows\SystemRoot\odinusb.log`、`odintouch.log` 与 `odinhb.log`，和基线 T20 快照逐字段比较。当前驱动仍会覆盖旧日志，因此只能拿到最近一次 T20，不能据此比较 T0/T20 演化。
 
 设备安全边界：
 
@@ -165,7 +165,7 @@ bootstatuspolicy ignoreallfailures
 | `p1` | `0x0420` | 代码按 PORTSC 1 解释 |
 | `p2` | `0x0430` | 代码按 PORTSC 2 解释 |
 
-采样时间为 tick 0 和 tick 2500。轮询间隔是 8 ms，因此 `T20` 实际约 20 秒，不是精确的 20.000 秒。
+采样时间为 tick 0 和 tick 2500。轮询间隔是 8 ms，因此 `T20` 实际约 20 秒，不是精确的 20.000 秒。已取回的基线 T20 为 `p1=0x000002a0`、`p2=0x0e0002a0`：两者均为 `PP=1`、`PLS=RxDetect`、`CCS=0`、`PED=0`、`PR=0`；Port2 另有 `WRC/PEC/CSC`，没有 `LWS`。
 
 **注意**：`0x0A600000` 上存在不同 IP 块/多层地址窗口时，不能把上述偏移直接当成标准 xHCI 基址。读取值之前必须用 odin 的设备树、DWC3/xHCI 绑定和芯片手册确认每块基址。
 
@@ -185,7 +185,7 @@ bootstatuspolicy ignoreallfailures
 1. 最小改动：USB 两次快照分别写 `odinusb-t0.log`、`odinusb-t20.log`，不改通用写入函数。
 2. 通用改动：为诊断写入增加 append/overwrite 模式，并为 USB 使用 append；同时处理并发和文件长度上限。
 
-本轮只记录该缺陷，**没有修改驱动行为或重新构建 `.sys`**。
+本轮只记录该缺陷，**没有修改驱动行为或重新构建 `.sys`**。UEFI 诊断镜像没有改动 Windows 驱动，因此日志覆盖行为保持不变。
 
 ### 4.3 历史 Windows 侧尝试
 
@@ -202,14 +202,26 @@ bootstatuspolicy ignoreallfailures
 
 `clean-config/prep-oobe.cmd` 会禁用一组 Qualcomm 服务，包括 `qcpep`、`qcpil`、`QcUsbFnSSFilter`、`ufnserialclass` 等，并将部分 DriverStore 目录改名。这是系统级实验，不是稳定的生产配置；不要在唯一可用的 Windows 安装上直接重放。
 
-目录中的 `qemu-*.log` 主要是 EDK II/QEMU 启动日志，包含 `ConvertPages` 和镜像启动失败信息。它们证明的是 QEMU 侧曾尝试引导相应入口，**不是 odin 真机 USB 证据**。没有找到包含 `snps=`、`gctl=` 或 `odinusb` 的已回收日志。
+目录中的 `qemu-*.log` 主要是 EDK II/QEMU 启动日志，包含 `ConvertPages` 和镜像启动失败信息。它们证明的是 QEMU 侧曾尝试引导相应入口，**不是 odin 真机 USB 证据**。本轮已从 Windows 分区只读回收真机 `odinusb.log`、`odintouch.log` 与 `setupapi.dev.log`；`setupapi.dev.log` 证明 `ACPI\PNP0D10\0` 已由 `usbxhci.inf` 启动，`USB\ROOT_HUB30` 已由 `usbhub3.inf` 启动，`ACPI\QCOM1A8B\0` 已配置 `urssynopsys.inf` / `UrsSynopsys`。因此故障不是通用 xHCI 或根集线器完全未启动，而是控制器运行后端口未检测到设备连接。
+
+### 4.4 单变量 UEFI 诊断结果
+
+| 项目 | 内容 |
+|---|---|
+| 变量 | 仅在 `OdinTouchInitDxe` 中用 `#if 0` 禁用 DWC3 core、USB2/3 PHY 软复位与 Host 角色切换块 |
+| 保持不变 | Windows ACPI、DTB、触摸初始化、ReadyToBoot VBUS 回调、Windows 驱动 |
+| 诊断 FD SHA-256 | `29bfd69caa71d6a538e4b16c00cf1574f64283821b66927c1894c2e896a51938` |
+| 诊断 boot.img SHA-256 | `f6f79a3d368f2d30019d35d3080729e73a72b4927460f84673add4cef0c22d5e` |
+| 启动方式 | `fastboot boot`，未写入任何分区 |
+| 结果 | 镜像加载成功；等待 Windows 启动后主机侧仍无 USB 枚举 |
+| 结论边界 | 只能说明“仅禁用该复位块”不足以恢复枚举；尚需比较诊断启动后的 T20 PORTSC，不能直接判定该块无关 |
 
 ## 5. 下一轮 USB 排查顺序
 
 | 顺序 | 动作 | 判定 |
 |---|---|---|
-| 1 | 取回 `odintouch.log`、当前 `odinusb.log`、`odinhb.log`，记录 Windows 版本和 USB 设备管理器状态 | 先确认触摸线程确实运行、USB 诊断是否执行 |
-| 2 | 修正 USB 日志覆盖问题，重新构建/测试签名 | 必须同时拿到 T0 和 T20 |
+| 1 | 基线日志已取回；诊断启动后再次取回 `odintouch.log`、`odinusb.log`、`odinhb.log` | 对比基线与诊断镜像的 T20 PORTSC，确认禁用复位块是否改变端口状态 |
+| 2 | 修正 USB 日志覆盖问题，重新构建/测试签名 | 必须同时拿到 T0 和 T20；当前只能比较不同启动之间的 T20 |
 | 3 | 核对 odin DT/ACPI 中 DWC3、xHCI、PHY、USB 电源/Type-C 节点及 MMIO 资源 | 确认基址、偏移、时钟、复位、GPIO、PHY 和 ACPI 绑定，不凭寄存器名猜 |
 | 4 | 查 Windows 设备管理器隐藏设备、SetupAPI 设备节点、Problem Code 和驱动服务状态 | 区分“控制器未枚举”“驱动未启动”“端口无供电”“仅 USB2/USB3 失败” |
 | 5 | 核对 `QcUsbFnSSFilter`、`ufnserialclass` 是否仍被历史脚本禁用；记录当前值后逐项恢复并复测 | 历史脚本没有对应恢复记录，不能假定它们已启用 |
@@ -264,6 +276,8 @@ export DRV_SRC=/path/to/qc8350/platform
 | 文件 | SHA-256 |
 |---|---|
 | `out/uefi-odin-woa-DEBUG.img` | `5b323b28511ec6a0eb6c294511a4e1e87e48129640173f6d6bbc0d0986bea133` |
+| 诊断 FD（禁用 DWC3/PHY 复位） | `29bfd69caa71d6a538e4b16c00cf1574f64283821b66927c1894c2e896a51938` |
+| 诊断 `uefi-odin-woa-DEBUG.img` | `f6f79a3d368f2d30019d35d3080729e73a72b4927460f84673add4cef0c22d5e` |
 | `odintouch/odintouch.sys` | `78386be3cecf4f074d6835f554cdbe579157234e8ab1eb5b3064156802750953` |
 | `odintouch/odintouch.signed.sys` | `cbaeb117590c81ac60db2eec89c38ad83bdc07e5f5ebd5e43283524170bb036f` |
 | `backup/sda-gpt.bin` | `bf0cdda0cffb4e9658ca0feeb9591099309ee061e35983f3bdadc9d81c61c9d7` |
