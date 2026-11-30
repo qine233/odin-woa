@@ -3,6 +3,7 @@
 #include "OdinTouchBoard.h"
 #include "OdinTouchBus.h"
 #include "FtsProtocol.h"
+#include "OdinSpmiKeys.h"
 
 static void *my_memcpy(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
@@ -24,6 +25,8 @@ void *memset(void *dst, int c, size_t n) { return my_memset(dst, c, n); }
 #define MAX_CONTACTS 10
 #define REPORT_ID_TOUCH    0x01
 #define REPORT_ID_MAXCOUNT 0x02
+#define REPORT_ID_VOLUME   0x03
+#define REPORT_ID_POWER    0x04
 
 #define FINGER_COLLECTION \
     0x05, 0x0D,       /* Usage Page (Digitizers) */ \
@@ -94,6 +97,35 @@ static const UCHAR g_ReportDescriptor[] = {
     0x75, 0x08,
     0x95, 0x01,
     0xB1, 0x02,       /* Feature (Data,Var,Abs) */
+    0xC0,             /* End Collection (Touch Screen) */
+    /* Top-Level Collection 2: Volume Up / Volume Down (Consumer Control) */
+    0x05, 0x0C,       /* Usage Page (Consumer) */
+    0x09, 0x01,       /* Usage (Consumer Control) */
+    0xA1, 0x01,       /* Collection (Application) */
+    0x85, REPORT_ID_VOLUME,
+    0x15, 0x00,
+    0x25, 0x01,
+    0x75, 0x01,
+    0x95, 0x02,
+    0x09, 0xE9,       /*   Usage (Volume Increment) - bit 0 */
+    0x09, 0xEA,       /*   Usage (Volume Decrement) - bit 1 */
+    0x81, 0x02,       /*   Input (Data,Var,Abs) */
+    0x95, 0x06,
+    0x81, 0x03,       /*   Input (Const,Var,Abs) - padding */
+    0xC0,             /* End Collection */
+    /* Top-Level Collection 3: Power Button (System Control) */
+    0x05, 0x01,       /* Usage Page (Generic Desktop) */
+    0x09, 0x80,       /* Usage (System Control) */
+    0xA1, 0x01,       /* Collection (Application) */
+    0x85, REPORT_ID_POWER,
+    0x15, 0x00,
+    0x25, 0x01,
+    0x75, 0x01,
+    0x95, 0x01,
+    0x09, 0x81,       /*   Usage (System Power Down) - bit 0 */
+    0x81, 0x02,       /*   Input (Data,Var,Abs) */
+    0x95, 0x07,
+    0x81, 0x03,       /*   Input (Const,Var,Abs) - padding */
     0xC0              /* End Collection */
 };
 
@@ -133,7 +165,8 @@ typedef struct _ODIN_TOUCH_EXT {
 
     KSPIN_LOCK Lock;
     PIRP       PendingReadIrp;
-    TOUCH_INPUT_REPORT QueuedReport;
+    UCHAR      QueuedReport[sizeof(TOUCH_INPUT_REPORT)];
+    ULONG      QueuedReportLen;
     BOOLEAN    HasQueuedReport;
 
     ODIN_SLOT  Slots[MAX_CONTACTS];
@@ -268,14 +301,15 @@ static int fmt_str(char *p, const char *s) {
     return n;
 }
 
-static void submit_report(ODIN_TOUCH_EXT *ext, const TOUCH_INPUT_REPORT *rep) {
+static void submit_report_raw(ODIN_TOUCH_EXT *ext, const void *buf, ULONG len) {
     PIRP irp = NULL;
     KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->Lock);
     if (ext->PendingReadIrp != NULL) {
         irp = ext->PendingReadIrp;
         ext->PendingReadIrp = NULL;
-    } else {
-        my_memcpy(&ext->QueuedReport, rep, sizeof(*rep));
+    } else if (len <= sizeof(ext->QueuedReport)) {
+        my_memcpy(ext->QueuedReport, buf, len);
+        ext->QueuedReportLen = len;
         ext->HasQueuedReport = TRUE;
     }
     KeReleaseSpinLock(&ext->Lock, irql);
@@ -283,16 +317,20 @@ static void submit_report(ODIN_TOUCH_EXT *ext, const TOUCH_INPUT_REPORT *rep) {
     if (irp != NULL) {
         PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
         ULONG outLen = sp->Parameters.DeviceIoControl.OutputBufferLength;
-        if (irp->UserBuffer != NULL && outLen >= sizeof(*rep)) {
-            my_memcpy(irp->UserBuffer, rep, sizeof(*rep));
+        if (irp->UserBuffer != NULL && outLen >= len) {
+            my_memcpy(irp->UserBuffer, buf, len);
             irp->IoStatus.Status = STATUS_SUCCESS;
-            irp->IoStatus.Information = sizeof(*rep);
+            irp->IoStatus.Information = len;
         } else {
             irp->IoStatus.Status = STATUS_BUFFER_TOO_SMALL;
             irp->IoStatus.Information = 0;
         }
         IoCompleteRequest(irp, IO_NO_INCREMENT);
     }
+}
+
+static void submit_report(ODIN_TOUCH_EXT *ext, const TOUCH_INPUT_REPORT *rep) {
+    submit_report_raw(ext, rep, sizeof(*rep));
 }
 
 static int rpmh_enable_ldoc2(uint32_t *out_addr, uint32_t *out_st) {
@@ -474,9 +512,51 @@ static void odin_touch_thread(PVOID ctx) {
     static const WCHAR usb_log_path[] = L"\\SystemRoot\\odinusb.log";
     uint32_t usb_ticks = 0;
 
-    /* Main touch polling loop (8ms = 125 Hz) */
+    /* Map SPMI PMIC arbiter read-only observer for hardware Volume/Power keys */
+    struct zk_arbiter spmi_arb;
+    struct zk_keys spmi_keys;
+    my_memset(&spmi_arb, 0, sizeof(spmi_arb));
+    spmi_keys.pon = -1;
+    spmi_keys.gpio = -1;
+    int spmi_ok = 0;
+    {
+        PHYSICAL_ADDRESS spa;
+        spa.QuadPart = 0x0C440000ULL;
+        spmi_arb.core = (volatile uint32_t *)MmMapIoSpaceEx(spa, 0x2000, PAGE_READWRITE | PAGE_NOCACHE);
+        spa.QuadPart = 0x0C40A000ULL;
+        spmi_arb.cnfg = (volatile uint32_t *)MmMapIoSpaceEx(spa, 0x2000, PAGE_READWRITE | PAGE_NOCACHE);
+        spa.QuadPart = 0x0E600000ULL;
+        spmi_arb.obs  = (volatile uint32_t *)MmMapIoSpaceEx(spa, 0x10000, PAGE_READWRITE | PAGE_NOCACHE);
+        spmi_arb.ee   = 0;
+        if (spmi_arb.core && spmi_arb.cnfg && spmi_arb.obs && zk_open(&spmi_arb, &spmi_keys) == 0) {
+            spmi_ok = 1;
+        }
+    }
+    uint8_t prev_keys = 0;
+
+    /* Main touch + hardware keys polling loop (8ms = 125 Hz) */
     uint8_t raw[FTS_EVENT_SIZE * MAX_CONTACTS];
     while (!ext->StopThread) {
+        if (spmi_ok && (usb_ticks % 3u) == 0u) {
+            uint8_t cur_keys = 0;
+            if (zk_sample(&spmi_arb, &spmi_keys, &cur_keys) == 0 && cur_keys != prev_keys) {
+                uint8_t diff = cur_keys ^ prev_keys;
+                if (diff & (ZK_KEY_VOLUP | ZK_KEY_VOLDOWN)) {
+                    UCHAR vrep[2];
+                    vrep[0] = REPORT_ID_VOLUME;
+                    vrep[1] = (UCHAR)(((cur_keys & ZK_KEY_VOLUP) ? 0x01u : 0x00u) |
+                                      ((cur_keys & ZK_KEY_VOLDOWN) ? 0x02u : 0x00u));
+                    submit_report_raw(ext, vrep, sizeof(vrep));
+                }
+                if (diff & ZK_KEY_POWER) {
+                    UCHAR prep[2];
+                    prep[0] = REPORT_ID_POWER;
+                    prep[1] = (UCHAR)((cur_keys & ZK_KEY_POWER) ? 0x01u : 0x00u);
+                    submit_report_raw(ext, prep, sizeof(prep));
+                }
+                prev_keys = cur_keys;
+            }
+        }
         if (usb && (usb_ticks == 0 || usb_ticks == 2500)) {
             char ubuf[256];
             int q = 0;
@@ -671,11 +751,12 @@ static NTSTATUS OdinInternalIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
         }
         case IOCTL_HID_READ_REPORT: {
             KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->Lock);
-            if (ext->HasQueuedReport && Irp->UserBuffer && outLen >= sizeof(TOUCH_INPUT_REPORT)) {
-                my_memcpy(Irp->UserBuffer, &ext->QueuedReport, sizeof(TOUCH_INPUT_REPORT));
+            if (ext->HasQueuedReport && Irp->UserBuffer && outLen >= ext->QueuedReportLen) {
+                ULONG rlen = ext->QueuedReportLen;
+                my_memcpy(Irp->UserBuffer, ext->QueuedReport, rlen);
                 ext->HasQueuedReport = FALSE;
                 KeReleaseSpinLock(&ext->Lock, irql);
-                info = sizeof(TOUCH_INPUT_REPORT);
+                info = rlen;
                 break;
             }
             if (ext->PendingReadIrp == NULL) {
