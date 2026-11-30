@@ -1,0 +1,22 @@
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = OdinClockDiagDxe
+  FILE_GUID                      = 7C4F92B1-8E3A-4D19-A205-9E1B5F7C3D42
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = OdinClockDiagEntry
+
+[Sources]
+  OdinClockDiagDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+
+[LibraryClasses]
+  UefiDriverEntryPoint
+  UefiBootServicesTableLib
+  DebugLib
+
+[Depex]
+  TRUE
