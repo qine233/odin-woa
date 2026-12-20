@@ -290,6 +290,10 @@ static inline VOID IoMarkIrpPending(PIRP Irp) {
     IoGetCurrentIrpStackLocation(Irp)->Control |= SL_PENDING_RETURNED;
 }
 
+static inline PDRIVER_CANCEL IoSetCancelRoutine(PIRP Irp, PDRIVER_CANCEL CancelRoutine) {
+    return __atomic_exchange_n(&Irp->CancelRoutine, CancelRoutine, __ATOMIC_SEQ_CST);
+}
+
 #define DLLIMP __declspec(dllimport)
 DLLIMP PVOID    MmMapIoSpaceEx(PHYSICAL_ADDRESS PhysicalAddress, SIZE_T NumberOfBytes, ULONG Protect);
 DLLIMP VOID     MmUnmapIoSpace(PVOID BaseAddress, SIZE_T NumberOfBytes);
@@ -307,11 +311,13 @@ DLLIMP NTSTATUS KeWaitForSingleObject(PVOID Object, ULONG WaitReason, UCHAR Wait
 DLLIMP VOID     KeInitializeSpinLock(PKSPIN_LOCK SpinLock);
 DLLIMP KIRQL    KeAcquireSpinLockRaiseToDpc(PKSPIN_LOCK SpinLock);
 DLLIMP VOID     KeReleaseSpinLock(PKSPIN_LOCK SpinLock, KIRQL NewIrql);
+DLLIMP VOID     IoReleaseCancelSpinLock(KIRQL Irql);
 DLLIMP NTSTATUS ObReferenceObjectByHandle(HANDLE Handle, ULONG DesiredAccess, PVOID ObjectType, UCHAR AccessMode, PVOID *Object, PVOID HandleInformation);
 DLLIMP VOID     ObfDereferenceObject(PVOID Object);
 DLLIMP NTSTATUS ZwClose(HANDLE Handle);
 DLLIMP NTSTATUS ZwCreateFile(PHANDLE FileHandle, ULONG DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes, PIO_STATUS_BLOCK IoStatusBlock, PLARGE_INTEGER AllocationSize, ULONG FileAttributes, ULONG ShareAccess, ULONG CreateDisposition, ULONG CreateOptions, PVOID EaBuffer, ULONG EaLength);
 DLLIMP NTSTATUS ZwWriteFile(HANDLE FileHandle, HANDLE Event, PVOID ApcRoutine, PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length, PLARGE_INTEGER ByteOffset, PULONG Key);
+DLLIMP NTSTATUS ZwFlushBuffersFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock);
 DLLIMP VOID     RtlInitUnicodeString(PUNICODE_STRING DestinationString, const WCHAR *SourceString);
 DLLIMP ULONG    DbgPrintEx(ULONG ComponentId, ULONG Level, const char *Format, ...);
 DLLIMP NTSTATUS HidRegisterMinidriver(PHID_MINIDRIVER_REGISTRATION MinidriverRegistration);

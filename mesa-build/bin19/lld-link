@@ -1,0 +1,24 @@
+#!/bin/bash
+# lld-link wrapper: meson invokes the linker directly (c_ld = 'lld-link', bare name from
+# PATH).  Append our hand-built aarch64 zlib, and defer the CRT default libs
+# (libcmt/libvcruntime/libucrt) until after the Mesa archives so C11 thread symbols
+# resolve to Mesa's threads_win32.c (matching the CI build) instead of libvcruntime's
+# threads.obj.
+REAL=/opt/homebrew/opt/lld@19/bin/lld-link
+SELF_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+ZLIB_LIBDIR="${MESA_ZLIB_LIBDIR:-$SELF_DIR/zlib-obj}"
+crt=()
+rest=()
+for a in "$@"; do
+  low=$(printf '%s' "$a" | tr 'A-Z' 'a-z')
+  case "$low" in
+    libcmt.lib|libvcruntime.lib|libucrt.lib) crt+=("$a") ;;
+    *) rest+=("$a") ;;
+  esac
+done
+for a in "${rest[@]}"; do
+  case "$a" in
+    /OUT:*|/out:*|/DLL|/dll) exec "$REAL" "${rest[@]}" "${crt[@]}" "/libpath:$ZLIB_LIBDIR" zlib.lib ;;
+  esac
+done
+exec "$REAL" "${rest[@]}" "${crt[@]}"

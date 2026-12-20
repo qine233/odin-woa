@@ -1,0 +1,1496 @@
+/*
+ * odinpep.c -- Standard WDM PnP driver for ACPI\QCOM1A17 (PEP0) +
+ * \Device\QCOM_PEPDriver stub for Xiaomi MIX 4 (odin, SM8350) GPU bring-up.
+ *
+ * Self-contained ARM64 KM driver (zero external WDK dependency).
+ *
+ * Responsibilities:
+ *   1. Control device \Device\QCOM_PEPDriver (+ \DosDevices\QCOM_PEPDriver)
+ *      for qcdxkm8350.sys QUERY_INTERFACE + user-mode IOCTL_ODINPEP_READLOG.
+ *   2. Standard WDM AddDevice / PnP / Power FDO when bound to ACPI\QCOM1A17:
+ *      - Satisfies ACPI _DEP on \_SB.PEP0 for GPU0, SMMU, PIL, PMIC alarms.
+ *      - Registers and enables {55BECA03-BA2C-4FBC-9EFC-EE8ECA56F0C7} on the
+ *        real ACPI PDO so qcsmmu8350 / qcscm / qci2c / qcuart open our FDO.
+ *   3. Captures qcdxkm8350.sys Channel-0 error ring and logs every CREATE,
+ *      QUERY_INTERFACE, IOCTL, and callback safely into a 32 KB NonPaged log.
+ */
+#include "wdm_min.h"
+
+typedef char CHAR;
+typedef struct _GUID {
+    ULONG Data1;
+    USHORT Data2;
+    USHORT Data3;
+    UCHAR Data4[8];
+} GUID;
+
+typedef VOID (*PINTERFACE_REFERENCE)(PVOID Context);
+typedef VOID (*PINTERFACE_DEREFERENCE)(PVOID Context);
+
+typedef struct _INTERFACE {
+    USHORT Size;
+    USHORT Version;
+    PVOID Context;
+    PINTERFACE_REFERENCE InterfaceReference;
+    PINTERFACE_DEREFERENCE InterfaceDereference;
+} INTERFACE, *PINTERFACE;
+
+typedef struct _QI_PARAMS {
+    const GUID *InterfaceType;
+    USHORT Size;
+    USHORT Version;
+    PINTERFACE Interface;
+    PVOID InterfaceSpecificData;
+} QI_PARAMS;
+
+_Static_assert(sizeof(INTERFACE) == 0x20, "INTERFACE size");
+_Static_assert(offsetof(QI_PARAMS, Interface) == 0x10, "QI_PARAMS.Interface offset");
+
+#define IRP_MJ_CLEANUP          0x12
+#define IRP_MN_QUERY_INTERFACE  0x08
+#define FILE_DEVICE_UNKNOWN     0x00000022u
+#define DO_BUFFERED_IO          0x00000004u
+#define DO_DEVICE_INITIALIZING  0x00000080u
+#define DO_POWER_PAGABLE        0x00002000u
+#define SL_INVOKE_ON_SUCCESS    0x40u
+#define SL_INVOKE_ON_ERROR      0x80u
+#define SL_INVOKE_ON_CANCEL     0x20u
+#define STATUS_MORE_PROCESSING_REQUIRED ((NTSTATUS)0xC0000016L)
+
+#define IOCTL_ODINPEP_READLOG   0x80002000u
+
+typedef struct _ANSI_STRING {
+    USHORT Length;
+    USHORT MaximumLength;
+    CHAR *Buffer;
+} ANSI_STRING, *PANSI_STRING;
+
+typedef VOID (*PDEBUG_PRINT_CALLBACK)(PANSI_STRING Output, ULONG ComponentId, ULONG Level);
+
+DLLIMP NTSTATUS IoCreateDevice(PDRIVER_OBJECT DriverObject, ULONG DeviceExtensionSize,
+                               PUNICODE_STRING DeviceName, ULONG DeviceType,
+                               ULONG DeviceCharacteristics, BOOLEAN Exclusive,
+                               PDEVICE_OBJECT *DeviceObject);
+DLLIMP VOID     IoDeleteDevice(PDEVICE_OBJECT DeviceObject);
+DLLIMP PDEVICE_OBJECT IoAttachDeviceToDeviceStack(PDEVICE_OBJECT SourceDevice, PDEVICE_OBJECT TargetDevice);
+DLLIMP VOID     IoDetachDevice(PDEVICE_OBJECT TargetDevice);
+DLLIMP NTSTATUS IoCreateSymbolicLink(PUNICODE_STRING SymbolicLinkName, PUNICODE_STRING DeviceName);
+DLLIMP NTSTATUS IoDeleteSymbolicLink(PUNICODE_STRING SymbolicLinkName);
+DLLIMP NTSTATUS IoRegisterDeviceInterface(PDEVICE_OBJECT PhysicalDeviceObject,
+                                          const GUID *InterfaceClassGuid,
+                                          PUNICODE_STRING ReferenceString,
+                                          PUNICODE_STRING SymbolicLinkName);
+DLLIMP NTSTATUS IoSetDeviceInterfaceState(PUNICODE_STRING SymbolicLinkName, BOOLEAN Enable);
+DLLIMP VOID     PoStartNextPowerIrp(PIRP Irp);
+DLLIMP NTSTATUS PoCallDriver(PDEVICE_OBJECT DeviceObject, PIRP Irp);
+DLLIMP VOID     RtlFreeUnicodeString(PUNICODE_STRING UnicodeString);
+DLLIMP NTSTATUS DbgSetDebugPrintCallback(PDEBUG_PRINT_CALLBACK DebugPrintCallback, BOOLEAN Enable);
+DLLIMP NTSTATUS PoFxRegisterPluginEx(PVOID PepInformation, ULONGLONG Flags, PVOID KernelInformation);
+
+typedef struct _FDO_EXT {
+    ULONG Magic;
+    PDEVICE_OBJECT Pdo;
+    PDEVICE_OBJECT Lower;
+    UNICODE_STRING SymLink;
+    UNICODE_STRING SymLinkIcb;
+    UNICODE_STRING SymLinkRes;
+} FDO_EXT, *PFDO_EXT;
+
+#define FDO_MAGIC 0x50455046u /* 'PEPF' */
+
+/* {55BECA03-BA2C-4FBC-9EFC-EE8ECA56F0C7} -- Qualcomm PEP Device Interface GUID */
+static const GUID GUID_QCOM_PEP_INTERFACE = {
+    0x55BECA03u, 0xBA2Cu, 0x4FBCu, {0x9Eu, 0xFCu, 0xEEu, 0x8Eu, 0xCAu, 0x56u, 0xF0u, 0xC7u}
+};
+
+/* {99F8BBDB-5B65-444B-ADBE-5B87EFEDD76C} -- Qualcomm PEP ICB/DCVS Interface GUID */
+static const GUID GUID_QCOM_PEP_ICB = {
+    0x99F8BBDBu, 0x5B65u, 0x444Bu, {0xADu, 0xBEu, 0x5Bu, 0x87u, 0xEFu, 0xEDu, 0xD7u, 0x6Cu}
+};
+
+/* {FF4F9890-6DA8-4BEB-A515-FCA745286F3D} -- Qualcomm PEP AOP GPU ACD QMP Interface GUID */
+static const GUID GUID_QCOM_PEP_ACD = {
+    0xFF4F9890u, 0x6DA8u, 0x4BEBu, {0xA5u, 0x15u, 0xFCu, 0xA7u, 0x45u, 0x28u, 0x6Fu, 0x3Du}
+};
+
+/* {A0E1DD36-DFB9-4C0E-BBAA-78F0746BE181} -- Qualcomm PEP ACD ASL resource Interface GUID */
+static const GUID GUID_QCOM_PEP_RES = {
+    0xA0E1DD36u, 0xDFB9u, 0x4C0Eu, {0xBBu, 0xAAu, 0x78u, 0xF0u, 0x74u, 0x6Bu, 0xE1u, 0x81u}
+};
+
+/* ---- TopazGpu v15: PEP (PoFx plugin) types/constants for CPU perf states ---- */
+typedef VOID *PEPHANDLE;
+typedef VOID *POHANDLE;
+
+typedef struct _PEP_INFORMATION {
+    USHORT Version;
+    USHORT Size;
+    PVOID AcceptDeviceNotification;
+    PVOID AcceptProcessorNotification;
+    PVOID AcceptAcpiNotification;
+} PEP_INFORMATION;
+
+typedef struct _PEP_KERNEL_INFORMATION_V2 {
+    USHORT Version;
+    USHORT Size;
+    POHANDLE Plugin;
+    PVOID RequestWorker;
+    PVOID EnumerateUnmaskedInterrupts;
+    PVOID ProcessorHalt;
+    PVOID RequestInterrupt;
+    PVOID TransitionCriticalResource;
+    PVOID ProcessorIdleVeto;
+    PVOID PlatformIdleVeto;
+    PVOID UpdateProcessorIdleState;
+    PVOID UpdatePlatformIdleState;
+} PEP_KERNEL_INFORMATION_V2;
+
+_Static_assert(sizeof(PEP_INFORMATION) == 0x20, "PEP_INFORMATION size");
+_Static_assert(sizeof(PEP_KERNEL_INFORMATION_V2) == 0x58, "PEP_KERNEL_INFORMATION_V2 size");
+
+#define PEP_NOTIFY_PPM_QUERY_CAPABILITIES        0x01u
+#define PEP_NOTIFY_PPM_QUERY_FEEDBACK_COUNTERS   0x09u
+#define PEP_NOTIFY_PPM_FEEDBACK_READ             0x0Au
+#define PEP_NOTIFY_PPM_QUERY_PERF_CAPABILITIES   0x0Bu
+#define PEP_NOTIFY_PPM_PERF_CONSTRAINTS          0x0Cu
+#define PEP_NOTIFY_PPM_PERF_SET                  0x0Du
+#define PEP_NOTIFY_PPM_QUERY_DISCRETE_PERF_STATES 0x29u
+#define PEP_NOTIFY_PPM_QUERY_DOMAIN_INFO         0x2Au
+#define PEP_NOTIFY_PPM_PERF_SET_STATE            0x2Bu
+#define PEP_NOTIFY_PPM_QUERY_PERF_EPP_SUPPORT    0x2Cu
+#define PEP_NOTIFY_PPM_QUERY_AUTONOMOUS_SUPPORT  0x2Fu
+
+typedef struct _PEP_CPU_REC {
+    volatile ULONG QueryCnt;
+    volatile ULONG Dom;
+    volatile ULONG Uid;
+    volatile ULONG Highest, Nominal, LowNL, Lowest, DomId, Members;
+    volatile ULONG Guaranteed, Reasons;
+    volatile ULONG SetMin, SetMax, SetDesired, SetTW, SetTol, SetCnt;
+    volatile ULONG State0, State1, State2, State3, StateCnt;
+    volatile ULONG Did0, Did1;
+    volatile ULONG Caps0, Caps1;
+    volatile ULONGLONG RawHandle;
+} PEP_CPU_REC;
+
+/* Anchor for .reloc emission */
+PVOID g_RelocAnchor = (PVOID)&g_RelocAnchor;
+
+#define LOG_CAP 32768
+static CHAR g_Log[LOG_CAP];
+static ULONG g_LogLen = 0;
+static KSPIN_LOCK g_LogLock;
+static PDEVICE_OBJECT g_DevObj = NULL;
+static LONG g_CreateCnt = 0;
+static LONG g_QiCnt = 0;
+static LONG g_IoctlCnt = 0;
+static LONG g_CbCnt = 0;
+static LONG g_DbgCnt = 0;
+
+/* Safe NonPaged ring buffer for qcdxkm8350.sys channel 0 error trace (0x10668) */
+#define QCDX_RING_ENTRIES 256u
+#define QCDX_ENTRY_SIZE   0x28u
+static UCHAR g_QcdxRing[QCDX_RING_ENTRIES * QCDX_ENTRY_SIZE];
+static ULONG_PTR g_QcdxBase = 0;
+static UCHAR *g_QcdxBuf = NULL;
+static ULONG g_QcdxCap = 0;
+static LONG g_QcdxArmed = 0;
+
+static VOID MemZero(PVOID dst, SIZE_T n) {
+    PUCHAR p = (PUCHAR)dst;
+    for (SIZE_T i = 0; i < n; ++i) p[i] = 0;
+}
+
+static VOID MemCopy(PVOID dst, const VOID *src, SIZE_T n) {
+    PUCHAR d = (PUCHAR)dst;
+    const UCHAR *s = (const UCHAR *)src;
+    for (SIZE_T i = 0; i < n; ++i) d[i] = s[i];
+}
+
+static VOID LogAppendRaw(const CHAR *s, ULONG n) {
+    KIRQL irql = KeAcquireSpinLockRaiseToDpc(&g_LogLock);
+    if (g_LogLen + n < LOG_CAP - 1) {
+        MemCopy(g_Log + g_LogLen, s, n);
+        g_LogLen += n;
+        g_Log[g_LogLen] = '\0';
+    }
+    KeReleaseSpinLock(&g_LogLock, irql);
+}
+
+static ULONG FmtHex64(CHAR *dst, ULONGLONG v, int nibs) {
+    for (int i = nibs - 1; i >= 0; --i) {
+        ULONG nib = (ULONG)((v >> (i * 4)) & 0xF);
+        *dst++ = (CHAR)(nib < 10 ? '0' + nib : 'A' + nib - 10);
+    }
+    return (ULONG)nibs;
+}
+
+static ULONG FmtStr(CHAR *dst, const CHAR *s) {
+    ULONG n = 0;
+    while (*s) dst[n++] = *s++;
+    return n;
+}
+
+static VOID LogLine(const CHAR *msg) {
+    CHAR buf[256];
+    ULONG n = FmtStr(buf, msg);
+    buf[n++] = '\r';
+    buf[n++] = '\n';
+    LogAppendRaw(buf, n);
+}
+
+static VOID LogGuid(const CHAR *tag, const GUID *g, USHORT sz, USHORT ver) {
+    CHAR buf[192];
+    ULONG n = 0;
+    n += FmtStr(buf + n, tag);
+    n += FmtStr(buf + n, " {");
+    n += FmtHex64(buf + n, g->Data1, 8);
+    buf[n++] = '-';
+    n += FmtHex64(buf + n, g->Data2, 4);
+    buf[n++] = '-';
+    n += FmtHex64(buf + n, g->Data3, 4);
+    buf[n++] = '-';
+    n += FmtHex64(buf + n, g->Data4[0], 2);
+    n += FmtHex64(buf + n, g->Data4[1], 2);
+    buf[n++] = '-';
+    for (int i = 2; i < 8; ++i) n += FmtHex64(buf + n, g->Data4[i], 2);
+    n += FmtStr(buf + n, "} sz=0x");
+    n += FmtHex64(buf + n, sz, 4);
+    n += FmtStr(buf + n, " ver=");
+    n += FmtHex64(buf + n, ver, 2);
+    buf[n++] = '\r';
+    buf[n++] = '\n';
+    LogAppendRaw(buf, n);
+}
+
+static VOID LogCall(const CHAR *tag, ULONGLONG a0, ULONGLONG a1, ULONGLONG a2, ULONGLONG a3) {
+    CHAR buf[220];
+    ULONG n = 0;
+    n += FmtStr(buf + n, tag);
+    n += FmtStr(buf + n, " a0=0x");
+    n += FmtHex64(buf + n, a0, 16);
+    n += FmtStr(buf + n, " a1=0x");
+    n += FmtHex64(buf + n, a1, 16);
+    n += FmtStr(buf + n, " a2=0x");
+    n += FmtHex64(buf + n, a2, 16);
+    n += FmtStr(buf + n, " a3=0x");
+    n += FmtHex64(buf + n, a3, 16);
+    buf[n++] = '\r';
+    buf[n++] = '\n';
+    LogAppendRaw(buf, n);
+}
+
+static BOOLEAN IsFdo(PDEVICE_OBJECT dev) {
+    if (!dev || dev == g_DevObj || !dev->DeviceExtension) return FALSE;
+    return ((PFDO_EXT)dev->DeviceExtension)->Magic == FDO_MAGIC;
+}
+
+static VOID StubRef(PVOID Context) { (void)Context; }
+static VOID StubDeref(PVOID Context) { (void)Context; }
+
+#define DEF_STUB_FN(OFF) \
+    static NTSTATUS StubFn_##OFF(ULONGLONG a0, ULONGLONG a1, ULONGLONG a2, ULONGLONG a3) { \
+        LONG c = __atomic_add_fetch(&g_CbCnt, 1, __ATOMIC_SEQ_CST); \
+        if (c <= 128) LogCall("CB +" #OFF, a0, a1, a2, a3); \
+        return STATUS_SUCCESS; \
+    }
+
+DEF_STUB_FN(20)
+static NTSTATUS StubFn_28(ULONGLONG a0, ULONGLONG a1, ULONGLONG a2, ULONGLONG a3) {
+    LONG c = __atomic_add_fetch(&g_CbCnt, 1, __ATOMIC_SEQ_CST);
+    ULONG_PTR lr = (ULONG_PTR)__builtin_return_address(0);
+    if (c <= 128) LogCall("CB +28", a0, a1, lr, a3);
+
+    if (__atomic_exchange_n(&g_QcdxArmed, 1, __ATOMIC_SEQ_CST) == 0) {
+        ULONG_PTR base = lr - 0x2e55a8ULL;
+        if ((base & 0xFFFULL) == 0 && *(const USHORT *)base == 0x5A4Du) {
+            g_QcdxBase = base;
+            volatile ULONGLONG *pBuf  = (volatile ULONGLONG *)(base + 0x213e00ULL);
+            volatile ULONG     *pCap  = (volatile ULONG     *)(base + 0x213e2cULL);
+            volatile ULONGLONG *pMask = (volatile ULONGLONG *)(base + 0x213e30ULL);
+            ULONGLONG oldBuf = *pBuf;
+            ULONG oldCap = *pCap;
+            ULONGLONG oldMask = *pMask;
+            MemZero(g_QcdxRing, sizeof(g_QcdxRing));
+            *pBuf = (ULONGLONG)(ULONG_PTR)g_QcdxRing;
+            *pCap = QCDX_RING_ENTRIES;
+            *pMask = 0xFFFFFFFFFFFFFFFFULL;
+            g_QcdxBuf = g_QcdxRing;
+            g_QcdxCap = QCDX_RING_ENTRIES;
+            LogCall("QCDX_TRACE_ARMED", base, oldBuf, oldCap, oldMask);
+        } else {
+            LogCall("QCDX_BASE_MISMATCH", lr, base, 0, 0);
+        }
+    }
+    return STATUS_SUCCESS;
+}
+DEF_STUB_FN(30)
+DEF_STUB_FN(38)
+DEF_STUB_FN(40)
+DEF_STUB_FN(48)
+DEF_STUB_FN(50)
+DEF_STUB_FN(58)
+
+static NTSTATUS AcdResStub(ULONGLONG a0, ULONGLONG a1, ULONGLONG a2, ULONGLONG a3) {
+    LONG c = __atomic_add_fetch(&g_CbCnt, 1, __ATOMIC_SEQ_CST);
+    ULONG h0 = 0, h1 = 0, h2 = 0, h3 = 0;
+    if (a0) {
+        const volatile ULONG *p = (const volatile ULONG *)(ULONG_PTR)a0;
+        h0 = p[0]; h1 = p[1]; h2 = p[2]; h3 = p[3];
+    }
+    if (c <= 128) {
+        LogCall("CB_ACDRES", a0, a1, a2, a3);
+        LogCall("ACDRES_HDR", ((ULONGLONG)h0 << 32) | h1, ((ULONGLONG)h2 << 32) | h3, c, 0);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS IcbFailStub(ULONGLONG a0, ULONGLONG a1, ULONGLONG a2, ULONGLONG a3) {
+    LONG c = __atomic_add_fetch(&g_CbCnt, 1, __ATOMIC_SEQ_CST);
+    if (c <= 128) LogCall("ICB_FAIL", a0, a1, a2, a3);
+    return STATUS_UNSUCCESSFUL;
+}
+
+static BOOLEAN StrContains(const CHAR *hay, const CHAR *sub) {
+    if (!hay || !sub) return FALSE;
+    for (ULONG i = 0; hay[i]; ++i) {
+        ULONG j = 0;
+        while (sub[j] && hay[i + j] == sub[j]) ++j;
+        if (!sub[j]) return TRUE;
+    }
+    return FALSE;
+}
+
+typedef struct _ICB_BW_LEVEL {
+    ULONGLONG Ib;
+    ULONGLONG Ab;
+} ICB_BW_LEVEL;
+
+typedef struct _ICB_REQ {
+    const CHAR *Master;
+    const CHAR *Slave;
+    ULONG NumLevels;
+    ULONG Pad;
+    const ICB_BW_LEVEL *Levels;
+} ICB_REQ;
+
+typedef struct _ICB_OUT {
+    ULONG BufBytes;
+    ULONG Pad;
+    UCHAR *Buf;
+} ICB_OUT;
+
+typedef struct _ICB_BCM_ENTRY {
+    ULONG Addr;
+    ULONG Vote;
+    ULONG WaitMask;
+} ICB_BCM_ENTRY;
+
+static BOOLEAN CmdDbLookupBcm(const CHAR *name, ULONG *outAddr, ULONG *outUnit, ULONG *outWidth, ULONG *outVcd) {
+    PHYSICAL_ADDRESS pa;
+    *outAddr = 0;
+    *outUnit = 1000;
+    *outWidth = 4;
+    *outVcd = 0;
+
+    pa.QuadPart = 0x0C300000LL;
+    UCHAR *msg = (UCHAR *)MmMapIoSpaceEx(pa, 0x100000, PAGE_READWRITE | PAGE_NOCACHE);
+    if (!msg) return FALSE;
+    ULONG dbPa = *(const volatile ULONG *)(msg + 0xF000C);
+    ULONG dbSz = *(const volatile ULONG *)(msg + 0xF0010);
+    MmUnmapIoSpace(msg, 0x100000);
+    if (!dbPa || !dbSz || dbSz > 0x100000) return FALSE;
+
+    pa.QuadPart = (LONGLONG)(ULONGLONG)dbPa;
+    UCHAR *db = (UCHAR *)MmMapIoSpaceEx(pa, dbSz, PAGE_READWRITE | PAGE_NOCACHE);
+    if (!db) return FALSE;
+
+    ULONG ver = *(const volatile ULONG *)(db + 0x00);
+    ULONG mag = *(const volatile ULONG *)(db + 0x04);
+    if (ver != 1 || mag != 0x0C0330DBu) {
+        LogCall("CMDDB_BADHDR", dbPa, dbSz, ver, mag);
+        MmUnmapIoSpace(db, dbSz);
+        return FALSE;
+    }
+
+    ULONGLONG target = 0;
+    for (ULONG k = 0; k < 8 && name[k]; ++k) {
+        target |= ((ULONGLONG)(UCHAR)name[k]) << (k * 8);
+    }
+
+    BOOLEAN found = FALSE;
+    for (ULONG r = 0; r < 8 && !found; ++r) {
+        const UCHAR *rh = db + 0x08 + r * 0x10;
+        USHORT hdrOff  = *(const volatile USHORT *)(rh + 0x02);
+        USHORT dataOff = *(const volatile USHORT *)(rh + 0x04);
+        USHORT cnt     = *(const volatile USHORT *)(rh + 0x06);
+        for (ULONG i = 0; i < cnt; ++i) {
+            ULONG eOff = 0x90u + (ULONG)hdrOff + i * 0x18u;
+            if (eOff + 0x18u > dbSz) break;
+            const UCHAR *ent = db + eOff;
+            ULONGLONG id = *(const volatile ULONGLONG *)(ent + 0x00);
+            if (id == target) {
+                *outAddr = *(const volatile ULONG *)(ent + 0x10);
+                USHORT auxLen = *(const volatile USHORT *)(ent + 0x14);
+                USHORT auxOff = *(const volatile USHORT *)(ent + 0x16);
+                ULONG aPos = 0x90u + (ULONG)dataOff + (ULONG)auxOff;
+                if (auxLen >= 8 && aPos + 8 <= dbSz) {
+                    *outUnit  = *(const volatile ULONG  *)(db + aPos + 0);
+                    *outWidth = *(const volatile USHORT *)(db + aPos + 4);
+                    *outVcd   = *(const volatile UCHAR  *)(db + aPos + 6);
+                }
+                found = TRUE;
+                break;
+            }
+        }
+    }
+    MmUnmapIoSpace(db, dbSz);
+    return found;
+}
+
+static inline ULONG MakeBcmVote(ULONG commit, ULONG valid, ULONG vx, ULONG vy) {
+    return ((commit & 1u) << 30) | ((valid & 1u) << 29) | ((vx & 0x3FFFu) << 14) | (vy & 0x3FFFu);
+}
+
+static NTSTATUS IcbGetRouteCount(const CHAR *master, const CHAR *slave, ULONG *outCount) {
+    ULONG cnt = 1;
+    if (StrContains(slave, "EBI1")) {
+        cnt = 3; /* SH0, MC0, ACV */
+    } else if (StrContains(slave, "GFX3D_CFG")) {
+        cnt = 1; /* CN0 */
+    }
+    if (outCount) *outCount = cnt;
+    LogCall("ICB_CNT", (ULONGLONG)(ULONG_PTR)master, (ULONGLONG)(ULONG_PTR)slave, cnt, 0);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS IcbGetRouteBcms(const ICB_REQ *req, ICB_OUT *out) {
+    if (!req || !out || !out->Buf) return STATUS_INVALID_PARAMETER;
+    BOOLEAN isDdr = StrContains(req->Slave, "EBI1");
+    ULONG cnt = isDdr ? 3u : 1u;
+    ULONG nLvl = req->NumLevels;
+    if (out->BufBytes < cnt * nLvl * (ULONG)sizeof(ICB_BCM_ENTRY)) {
+        LogCall("ICB_SMALL", out->BufBytes, cnt, nLvl, 0);
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    ICB_BCM_ENTRY *ents = (ICB_BCM_ENTRY *)out->Buf;
+    if (!isDdr) {
+        ULONG addr = 0, unit = 1000, width = 4, vcd = 0;
+        BOOLEAN ok = CmdDbLookupBcm("CN0", &addr, &unit, &width, &vcd);
+        LogCall("ICB_CN0", ok, addr, unit, ((ULONGLONG)width << 16) | vcd);
+        for (ULONG l = 0; l < nLvl; ++l) {
+            ULONGLONG ib = req->Levels ? req->Levels[l].Ib : 0;
+            ents[l].Addr = addr;
+            ents[l].Vote = (ib == 0) ? MakeBcmVote(1, 0, 0, 0) : MakeBcmVote(1, 1, 0, 1);
+            ents[l].WaitMask = 0x1u;
+        }
+    } else {
+        ULONG shA = 0, shU = 1000, shW = 4, shV = 0;
+        ULONG mcA = 0, mcU = 1000, mcW = 4, mcV = 0;
+        ULONG acA = 0, acU = 1,    acW = 1, acV = 0;
+        BOOLEAN ok0 = CmdDbLookupBcm("SH0", &shA, &shU, &shW, &shV);
+        BOOLEAN ok1 = CmdDbLookupBcm("MC0", &mcA, &mcU, &mcW, &mcV);
+        BOOLEAN ok2 = CmdDbLookupBcm("ACV", &acA, &acU, &acW, &acV);
+        LogCall("ICB_DDR_ADDR", ((ULONGLONG)ok0 << 2) | ((ULONGLONG)ok1 << 1) | ok2, shA, mcA, acA);
+        LogCall("ICB_DDR_META", ((ULONGLONG)shU << 16) | shW, ((ULONGLONG)mcU << 16) | mcW, nLvl,
+                req->Levels ? req->Levels[0].Ib : 0);
+        if (req->Levels && nLvl > 1) {
+            LogCall("ICB_DDR_LVLS", req->Levels[0].Ib, req->Levels[1].Ib, req->Levels[nLvl - 1].Ib, 0);
+        }
+
+        for (ULONG l = 0; l < nLvl; ++l) {
+            ICB_BCM_ENTRY *row = &ents[l * 3u];
+            row[0].Addr = shA;
+            row[0].Vote = 0x40000000u;
+            row[0].WaitMask = 0x7u;
+
+            row[1].Addr = mcA;
+            row[1].Vote = 0x40000000u;
+            row[1].WaitMask = 0x7u;
+
+            row[2].Addr = acA;
+            row[2].Vote = 0x40000000u;
+            row[2].WaitMask = 0x7u;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+static BOOLEAN GuidEq(const GUID *a, const GUID *b) {
+    if (!a || !b) return FALSE;
+    const UCHAR *pa = (const UCHAR *)a;
+    const UCHAR *pb = (const UCHAR *)b;
+    for (ULONG i = 0; i < 16; ++i) {
+        if (pa[i] != pb[i]) return FALSE;
+    }
+    return TRUE;
+}
+
+static PVOID const g_StubTable[] = {
+    (PVOID)StubFn_20, (PVOID)StubFn_28, (PVOID)StubFn_30, (PVOID)StubFn_38,
+    (PVOID)StubFn_40, (PVOID)StubFn_48, (PVOID)StubFn_50, (PVOID)StubFn_58,
+};
+
+static inline ULONG Rd32(const UCHAR *base, ULONG off) {
+    return *(const volatile ULONG *)(base + off);
+}
+
+static inline VOID Wr32(UCHAR *base, ULONG off, ULONG val) {
+    *(volatile ULONG *)(base + off) = val;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static VOID OdinPowerOnGpu(VOID) {
+    PHYSICAL_ADDRESS pa;
+    UCHAR *gcc = NULL, *cc = NULL;
+    ULONG v, i;
+
+    pa.QuadPart = 0x00100000LL;
+    gcc = (UCHAR *)MmMapIoSpaceEx(pa, 0x80000, PAGE_READWRITE | PAGE_NOCACHE);
+    pa.QuadPart = 0x03D90000LL;
+    cc = (UCHAR *)MmMapIoSpaceEx(pa, 0x9000, PAGE_READWRITE | PAGE_NOCACHE);
+    if (!gcc || !cc) {
+        LogCall("GPUPWR_MAP_FAIL", (ULONGLONG)(ULONG_PTR)gcc, (ULONGLONG)(ULONG_PTR)cc, 0, 0);
+        if (gcc) MmUnmapIoSpace(gcc, 0x80000);
+        if (cc) MmUnmapIoSpace(cc, 0x9000);
+        return;
+    }
+
+    /* 1. GCC GPU clocks: cfg_ahb (0x71004), gpll0 votes (0x52000 b15/16), memnoc_gfx (0x7100C), snoc_dvm (0x71018) */
+    ULONG gcc_pre = Rd32(gcc, 0x71004);
+    if (!(gcc_pre & 1u)) Wr32(gcc, 0x71004, gcc_pre | 1u);
+    for (i = 0; i < 20; ++i) {
+        if ((Rd32(gcc, 0x71004) & 0x80000000u) == 0) break;
+        KeStallExecutionProcessor(100);
+    }
+    ULONG gpll = Rd32(gcc, 0x52000);
+    if ((gpll & (3u << 15)) != (3u << 15)) Wr32(gcc, 0x52000, gpll | (3u << 15));
+    ULONG memnoc = Rd32(gcc, 0x7100C);
+    if (!(memnoc & 1u)) Wr32(gcc, 0x7100C, memnoc | 1u);
+    ULONG snoc = Rd32(gcc, 0x71018);
+    if (!(snoc & 1u)) Wr32(gcc, 0x71018, snoc | 1u);
+    KeStallExecutionProcessor(200);
+    ULONG gcc_post = Rd32(gcc, 0x71004);
+
+    /* 2. GPU_CC CX GDSC (0x106C) un-collapse (never touch < +0x1000) */
+    ULONG cx_pre = Rd32(cc, 0x106C);
+    if (cx_pre & 1u) {
+        Wr32(cc, 0x106C, (cx_pre & ~1u) & ~(0xFu << 12));
+        for (i = 0; i < 25; ++i) {
+            KeStallExecutionProcessor(200);
+            if (Rd32(cc, 0x106C) & 0x80000000u) break;
+        }
+    }
+    ULONG cx_post = Rd32(cc, 0x106C);
+
+    /* 3. Leave GPU_CC GX GDSC (0x100C) and GX BCR (0x1008) to GMU (just like Linux a6xx_gmu.c) */
+    ULONG gx_pre  = Rd32(cc, 0x100C);
+    ULONG gx_post = gx_pre;
+    ULONG gx_cfg  = Rd32(cc, 0x1010);
+
+    /* 4. GPU_CC CX/GMU/AON/SLEEP branch clocks (sm8350: 0x1004=cxo_aon, 0x1090=sleep_clk!) */
+    static const ULONG clk_offs[] = {
+        0x1004u, 0x1064u, 0x1078u, 0x107Cu, 0x1088u, 0x108Cu,
+        0x1090u, 0x1098u, 0x109Cu, 0x1170u, 0x1204u, 0x5000u, 0x802Cu, 0x8030u
+    };
+    for (i = 0; i < (ULONG)(sizeof(clk_offs) / sizeof(clk_offs[0])); ++i) {
+        ULONG cv = Rd32(cc, clk_offs[i]);
+        if (!(cv & 1u)) Wr32(cc, clk_offs[i], cv | 1u);
+    }
+    KeStallExecutionProcessor(500);
+
+    LogCall("GPUPWR_GCC_CX", gcc_pre, gcc_post, cx_pre, cx_post);
+    LogCall("GPUPWR_GX_CLK", gx_pre, gx_post, gx_cfg, Rd32(cc, 0x1090));
+    LogCall("GPUPWR_GMU_SMMU", Rd32(cc, 0x1098), Rd32(cc, 0x1004), Rd32(cc, 0x1170), Rd32(cc, 0x1204));
+
+    /* 5. Ensure GCC DISP (AHB + HF_AXI + SF_AXI) and DISP_CC clocks are enabled, log MDSS_HW_VERSION */
+    static const ULONG gcc_disp_clks[] = { 0x27004u, 0x2700Cu, 0x27014u };
+    for (i = 0; i < (ULONG)(sizeof(gcc_disp_clks) / sizeof(gcc_disp_clks[0])); ++i) {
+        ULONG gv = Rd32(gcc, gcc_disp_clks[i]);
+        if (!(gv & 1u)) Wr32(gcc, gcc_disp_clks[i], gv | 1u);
+    }
+    for (i = 0; i < 20; ++i) {
+        if ((Rd32(gcc, 0x27004) & 0x80000000u) == 0) break;
+        KeStallExecutionProcessor(100);
+    }
+    ULONG d_gcc_post = Rd32(gcc, 0x27004);
+    ULONG d_gdsc = 0, d_ahb = 0, mdss_ver = 0;
+    if ((d_gcc_post & 0x80000000u) == 0) {
+        pa.QuadPart = 0x0AF00000LL;
+        UCHAR *dcc = (UCHAR *)MmMapIoSpaceEx(pa, 0x5000, PAGE_READWRITE | PAGE_NOCACHE);
+        if (dcc) {
+            d_gdsc = Rd32(dcc, 0x3000);
+            if (d_gdsc & 1u) {
+                Wr32(dcc, 0x3000, d_gdsc & ~1u);
+                for (i = 0; i < 25; ++i) {
+                    KeStallExecutionProcessor(200);
+                    if (Rd32(dcc, 0x3000) & 0x80000000u) break;
+                }
+                d_gdsc = Rd32(dcc, 0x3000);
+            }
+            /* Linux mainline dispcc-sm8250.c (SM8350): ahb=0x2080, mdp=0x200C, rot=0x2014, lut=0x201C, vsync=0x2024, non_gdsc_ahb=0x4004, rscc_vsync=0x4008, rscc_ahb=0x400C */
+            static const ULONG disp_clks[] = {
+                0x2080u, 0x200Cu, 0x2014u, 0x201Cu, 0x2024u,
+                0x4004u, 0x4008u, 0x400Cu
+            };
+            for (i = 0; i < (ULONG)(sizeof(disp_clks) / sizeof(disp_clks[0])); ++i) {
+                ULONG dv = Rd32(dcc, disp_clks[i]);
+                if (!(dv & 1u)) Wr32(dcc, disp_clks[i], dv | 1u);
+            }
+            KeStallExecutionProcessor(200);
+            d_ahb = Rd32(dcc, 0x2080);
+            MmUnmapIoSpace(dcc, 0x5000);
+        }
+        pa.QuadPart = 0x0AE00000LL;
+        UCHAR *mdss = (UCHAR *)MmMapIoSpaceEx(pa, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
+        if (mdss) {
+            mdss_ver = Rd32(mdss, 0x0);
+            MmUnmapIoSpace(mdss, 0x1000);
+        }
+    }
+    LogCall("DISPPWR_MDSS", d_gcc_post, d_gdsc, d_ahb, mdss_ver);
+
+    MmUnmapIoSpace(cc, 0x9000);
+    MmUnmapIoSpace(gcc, 0x80000);
+}
+
+/*
+ * EPSS CPU performance-state vote for SM8350 (DT: qcom,cpufreq-hw-epss).
+ * Windows has no _PSS/_CPC and no PEP perf states, so XBL leaves the clusters at
+ * low default OPPs (little 1498MHz, big 710MHz, prime 845MHz).  Linux
+ * qcom-cpufreq-hw drives EPSS by writing a LUT index to base+0x320.
+ *   domain0 0x18591000 cpu0-3 (4), domain1 0x18592000 cpu4-6 (3),
+ *   domain2 0x18593000 cpu7 (1)
+ *   +0x000 ENABLE (bit0), +0x0b0 DCVS_CTRL (bit0 per-core),
+ *   +0x100 + i*4 FREQ_LUT (row: lval[7:0], core_count[18:16], src[31:30]),
+ *   +0x320 + j*4 PERF_STATE index (j=0..cores-1 when per-core DCVS).
+ * Pick the highest-frequency valid LUT row per cluster and vote it; a system
+ * thread re-applies the vote every 500ms if firmware/OSM resets it, and a
+ * private IOCTL exposes state read/force-write for runtime diagnostics.
+ */
+#define IOCTL_ODINPEP_EPSS 0x80002004u
+
+typedef struct _EPSS_REQ {
+    ULONG Domain;
+    ULONG Op;
+    ULONG Off;
+    ULONG Val;
+} EPSS_REQ;
+
+typedef struct _EPSS_RESP {
+    ULONG Status;
+    ULONG Enable;
+    ULONG Dcvs;
+    ULONG Perf;
+    ULONG Perf1;
+    ULONG Perf2;
+    ULONG Perf3;
+    ULONG DomState;
+    ULONG Target;
+    ULONG FixCnt;
+    ULONG WatchLogs;
+    ULONG Valid;
+} EPSS_RESP;
+
+static UCHAR *g_EpssMap[3] = { NULL, NULL, NULL };
+static ULONG g_EpssTarget[3] = { 0, 0, 0 };
+static const ULONG g_EpssNcores[3] = { 4, 3, 1 };
+/* Populated from the EPSS LUT by OdinEpssVote; read by the PEP callbacks. */
+static ULONG g_EpssMaxMhz[3] = { 1805, 2419, 2995 };
+static ULONG g_EpssMinMhz[3] = { 300, 576, 844 };
+static ULONG g_EpssNomMhz[3] = { 1805, 2419, 2995 };
+static volatile ULONG g_PepNotifCnt[64];
+static volatile ULONG g_PepDevNotifCnt[64];
+static volatile ULONG g_PepLastArg0[64];
+static volatile ULONG g_PepLastArg1[64];
+static volatile ULONG g_PepBadHandle = 0;
+static volatile ULONG g_PepDevDataRaw[64];
+static volatile ULONGLONG g_PepHandleRaw[64];
+static PEP_CPU_REC g_PepCpu[8];
+static LONG g_PepRegStatus = 0x7fffffff;
+static volatile ULONG g_PepRegAttempts = 0;
+static POHANDLE g_PepPlugin = NULL;
+static ULONG g_EpssDcvs[3] = { 0, 0, 0 };
+static LONG g_EpssThreadStarted = 0;
+static LONG g_EpssWatchLogs = 0;
+static LONG g_EpssFixCnt = 0;
+static LONG g_EpssIoctlLogs = 0;
+
+static VOID OdinEpssApply(ULONG d) {
+    UCHAR *b = g_EpssMap[d];
+    if (!b || !g_EpssTarget[d]) return;
+    Wr32(b, 0x320, g_EpssTarget[d]);
+    if (g_EpssDcvs[d] & 1) {
+        for (ULONG j = 1; j < g_EpssNcores[d]; ++j)
+            Wr32(b, 0x320 + j * 4, g_EpssTarget[d]);
+    }
+}
+
+static VOID OdinEpssVote(VOID) {
+    static const ULONG bases[3] = { 0x18591000u, 0x18592000u, 0x18593000u };
+    for (ULONG d = 0; d < 3; d++) {
+        if (!g_EpssMap[d]) {
+            PHYSICAL_ADDRESS pa;
+            pa.QuadPart = (LONGLONG)bases[d];
+            g_EpssMap[d] = (UCHAR *)MmMapIoSpaceEx(pa, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
+        }
+        UCHAR *b = g_EpssMap[d];
+        if (!b) {
+            LogCall("EPSS_MAP_FAIL", d, 0, 0, 0);
+            continue;
+        }
+        ULONG en = Rd32(b, 0x0);
+        ULONG dcvs = Rd32(b, 0xb0);
+        ULONG cur = Rd32(b, 0x320);
+        if (!g_EpssTarget[d]) {
+            ULONG best_idx = 0, best_lval = 0, best_raw = 0, valid = 0;
+            ULONG min_lval = 0xffffffffu;
+            for (ULONG i = 0; i < 40; i++) {
+                ULONG v = Rd32(b, 0x100 + i * 4);
+                ULONG src = (v >> 30) & 3;
+                ULONG lval = v & 0xff;
+                if (v == 0 || v == 0xffffffffu) continue;
+                valid++;
+                if (src && lval > 0) {
+                    if (lval < min_lval) min_lval = lval;
+                    if (lval > best_lval) {
+                        best_lval = lval;
+                        best_idx = i;
+                        best_raw = v;
+                    }
+                }
+            }
+            LogCall("EPSS_DOM", ((ULONGLONG)d << 32) | (en & 1),
+                    ((ULONGLONG)(dcvs & 1) << 32) | cur,
+                    ((ULONGLONG)best_idx << 32) | best_lval,
+                    ((ULONGLONG)valid << 32) | (best_raw & 0xffffffffu));
+            g_EpssDcvs[d] = dcvs & 1;
+            if ((en & 1) && best_lval > 0) g_EpssTarget[d] = best_idx;
+            if (best_lval > 0) {
+                ULONG hi = (best_lval * 192u + 5u) / 10u;
+                ULONG lo = (min_lval != 0xffffffffu)
+                           ? ((min_lval * 192u + 5u) / 10u) : g_EpssMinMhz[d];
+                g_EpssMaxMhz[d] = hi;
+                g_EpssNomMhz[d] = hi;
+                g_EpssMinMhz[d] = lo ? lo : 100u;
+            }
+        }
+        if ((en & 1) && g_EpssTarget[d]) {
+            OdinEpssApply(d);
+            KeStallExecutionProcessor(100);
+            LogCall("EPSS_SET", d, g_EpssTarget[d], Rd32(b, 0x320), Rd32(b, 0x20));
+        }
+    }
+}
+
+/* ---- TopazGpu v16: PoFx PEP plugin callbacks (conservative continuous model).
+ * Fixes vs v15 (which caused an early-boot failure):
+ *  - DPM callback uses the WDK 2-arg signature (ULONG Notification, PVOID Data).
+ *  - Registration happens only after IRP_MN_START_DEVICE succeeds (as qcpep does).
+ *  - Consistent continuous performance model: PerformanceStatesSupported=1 with
+ *    DiscretePerformanceStateCount=0, SchedulerDirectedTransitionsSupported=0 and
+ *    AffinitizePerfSet=0, so PPM uses PERF_SET (0x0D) and never indexes an empty
+ *    discrete-state table (v15 advertised SDPST with zero discrete states).
+ *  - Handle deref is limited to canonical kernel pointers.
+ *  - Unsupported notifications (0x0A/0x29/0x2B/...) are recorded and declined.
+ * IRQL: callbacks may run <= HIGH_LEVEL: no allocation, no waits, no logging.
+ */
+#ifndef PEP_V16_PERF_SUPPORTED
+#define PEP_V16_PERF_SUPPORTED 1
+#endif
+#ifndef PEP_V16_SCHED_DIRECTED
+#define PEP_V16_SCHED_DIRECTED 0
+#endif
+
+static ULONG PepHandleUid(PEPHANDLE Handle) {
+    ULONG_PTR p = (ULONG_PTR)Handle;
+    if (!Handle || ((p >> 48) != 0xFFFFu) || p < 0xFFFF800000000000ULL)
+        return 0xffffffffu;
+    /* qcpep8350 does the same: per-processor PEP handle +0xb0 = ACPI UID 0x10..0x17. */
+    return *(const volatile ULONG *)((const UCHAR *)Handle + 0xb0u);
+}
+
+static VOID PepNotifyBump(ULONG Notification, PVOID Data) {
+    if (Notification >= 64u)
+        return;
+    __atomic_add_fetch(&g_PepNotifCnt[Notification], 1, __ATOMIC_RELAXED);
+    if (!Data)
+        return;
+    /* Only inspect fields whose struct layout is known and at least 4/8 bytes wide. */
+    switch (Notification) {
+    case PEP_NOTIFY_PPM_QUERY_CAPABILITIES:   /* 16 bytes */
+    case PEP_NOTIFY_PPM_FEEDBACK_READ:        /* 16 bytes */
+    case PEP_NOTIFY_PPM_QUERY_PERF_CAPABILITIES: /* 24 bytes */
+    case PEP_NOTIFY_PPM_PERF_CONSTRAINTS:     /* 8 bytes */
+    case PEP_NOTIFY_PPM_PERF_SET:             /* 20 bytes */
+    case PEP_NOTIFY_PPM_QUERY_DISCRETE_PERF_STATES: /* 16 bytes */
+    case PEP_NOTIFY_PPM_QUERY_DOMAIN_INFO:    /* 16 bytes */
+        g_PepLastArg0[Notification] = *(const volatile ULONG *)Data;
+        g_PepLastArg1[Notification] = *((const volatile ULONG *)Data + 1u);
+        break;
+    case PEP_NOTIFY_PPM_QUERY_FEEDBACK_COUNTERS: /* ULONG Count + flexible array */
+    case PEP_NOTIFY_PPM_PERF_SET_STATE:          /* 4 x UCHAR */
+        g_PepLastArg0[Notification] = *(const volatile ULONG *)Data;
+        g_PepLastArg1[Notification] = 0;
+        break;
+    default:
+        g_PepLastArg0[Notification] = 0;
+        g_PepLastArg1[Notification] = 0;
+        break;
+    }
+}
+
+/* WDK PEPCALLBACKNOTIFYDPM: BOOLEAN (ULONG Notification, PVOID Data). */
+static BOOLEAN OdinPepAcceptDevice(ULONG Notification, PVOID Data) {
+    if (Notification < 64u) {
+        __atomic_add_fetch(&g_PepDevNotifCnt[Notification], 1, __ATOMIC_RELAXED);
+        if (Data)
+            g_PepDevDataRaw[Notification] = (ULONG)(ULONG_PTR)Data;
+    }
+    return FALSE;
+}
+
+/* WDK PEPCALLBACKNOTIFYPPM: BOOLEAN (PEPHANDLE Handle, ULONG Notification, PVOID Data). */
+static BOOLEAN OdinPepAcceptProcessor(PEPHANDLE Handle, ULONG Notification, PVOID Data) {
+    ULONG uid, cpu, dom;
+    ULONG_PTR hp = (ULONG_PTR)Handle;
+    PEP_CPU_REC *rec;
+
+    if (Notification < 64u)
+        g_PepHandleRaw[Notification] = (ULONGLONG)hp;
+    PepNotifyBump(Notification, Data);
+    uid = PepHandleUid(Handle);
+    if (uid >= 0x10u && uid <= 0x17u) {
+        cpu = uid - 0x10u;
+    } else {
+        __atomic_add_fetch(&g_PepBadHandle, 1, __ATOMIC_RELAXED);
+        cpu = 0;
+    }
+    dom = (cpu <= 3u) ? 0u : ((cpu <= 6u) ? 1u : 2u);
+    rec = &g_PepCpu[cpu];
+    rec->Uid = uid;
+    rec->RawHandle = (ULONGLONG)hp;
+    if (!Data)
+        return FALSE;
+
+    switch (Notification) {
+    case PEP_NOTIFY_PPM_QUERY_CAPABILITIES: {
+        /* PEP_PPM_QUERY_CAPABILITIES: ULONG FeedbackCounterCount, ULONG IdleStateCount,
+         * BOOLEAN PerformanceStatesSupported, BOOLEAN ParkingSupported,
+         * UCHAR DiscretePerformanceStateCount, UCHAR Reserved. */
+        struct {
+            ULONG FeedbackCounterCount;
+            ULONG IdleStateCount;
+            UCHAR PerformanceStatesSupported;
+            UCHAR ParkingSupported;
+            UCHAR DiscretePerformanceStateCount;
+            UCHAR Reserved;
+        } *caps = (void *)Data;
+        caps->FeedbackCounterCount = 0;
+        caps->IdleStateCount = 0;
+        caps->PerformanceStatesSupported = PEP_V16_PERF_SUPPORTED ? 1 : 0;
+        caps->ParkingSupported = 0;
+        caps->DiscretePerformanceStateCount = 0; /* continuous perf model (PERF_SET) */
+        caps->Reserved = 0;
+        rec->Caps0 = ((ULONG)caps->PerformanceStatesSupported << 8) | caps->ParkingSupported;
+        rec->Caps1 = caps->DiscretePerformanceStateCount;
+        rec->QueryCnt++;
+        return TRUE;
+    }
+    case PEP_NOTIFY_PPM_QUERY_FEEDBACK_COUNTERS: {
+        /* PEP_PPM_QUERY_FEEDBACK_COUNTERS: ULONG Count, counters[] */
+        *(volatile ULONG *)Data = 0;
+        return TRUE;
+    }
+    case PEP_NOTIFY_PPM_QUERY_PERF_CAPABILITIES: {
+        /* PEP_PPM_QUERY_PERF_CAPABILITIES: 6 x ULONG, values in MHz. */
+        volatile ULONG *d = (volatile ULONG *)Data;
+        ULONG hi = g_EpssMaxMhz[dom];
+        ULONG nom = g_EpssNomMhz[dom];
+        ULONG lo = g_EpssMinMhz[dom];
+        if (!hi) hi = 1000;
+        if (!nom || nom > hi) nom = hi;
+        if (!lo || lo > hi) lo = hi;
+        d[0] = hi;
+        d[1] = nom;
+        d[2] = lo;
+        d[3] = lo;
+        d[4] = dom;
+        d[5] = g_EpssNcores[dom];
+        rec->Dom = dom;
+        rec->Highest = hi;
+        rec->Nominal = nom;
+        rec->LowNL = lo;
+        rec->Lowest = lo;
+        rec->DomId = dom;
+        rec->Members = g_EpssNcores[dom];
+        return TRUE;
+    }
+    case PEP_NOTIFY_PPM_PERF_CONSTRAINTS: {
+        /* PEP_PPM_QUERY_PERF_CONSTRAINTS: ULONG GuaranteedPerformanceLimit, ULONG LimitReasons. */
+        volatile ULONG *d = (volatile ULONG *)Data;
+        ULONG hi = g_EpssMaxMhz[dom] ? g_EpssMaxMhz[dom] : 1000;
+        d[0] = hi;
+        d[1] = 0;
+        rec->Guaranteed = hi;
+        rec->Reasons = 0;
+        return TRUE;
+    }
+    case PEP_NOTIFY_PPM_PERF_SET: {
+        /* PEP_PPM_PERF_SET: Min, Max, Desired, TimeWindow, PerformanceTolerance (ULONGs, MHz).
+         * v16 observes only; hardware EPSS is already voted to the highest OPP by
+         * OdinEpssVote and firmware OSM/LMH handles thermal limiting. */
+        volatile ULONG *d = (volatile ULONG *)Data;
+        rec->SetMin = d[0];
+        rec->SetMax = d[1];
+        rec->SetDesired = d[2];
+        rec->SetTW = d[3];
+        rec->SetTol = d[4];
+        __atomic_add_fetch(&rec->SetCnt, 1, __ATOMIC_RELAXED);
+        return TRUE;
+    }
+    case PEP_NOTIFY_PPM_QUERY_DOMAIN_INFO: {
+        /* PEP_PPM_QUERY_DOMAIN_INFO: ULONG DomainId; UCHAR CoordinationType;
+         * BOOLEAN IdleProcessorsDiscounted, SchedulerDirectedTransitionsSupported,
+         * AffinitizePerfSet; ULONG WorstCaseTransitionLatency, Overhead. */
+        struct {
+            ULONG DomainId;
+            UCHAR CoordinationType;
+            BOOLEAN IdleProcessorsDiscounted;
+            BOOLEAN SchedulerDirectedTransitionsSupported;
+            BOOLEAN AffinitizePerfSet;
+            ULONG WorstCaseTransitionLatency;
+            ULONG WorstCaseTransitionOverhead;
+        } *di = (void *)Data;
+        di->DomainId = dom;
+        di->CoordinationType = 2; /* PROCESSOR_DOMAIN_COORDINATION_HW_ALL */
+        di->IdleProcessorsDiscounted = 1;
+        di->SchedulerDirectedTransitionsSupported = PEP_V16_SCHED_DIRECTED ? 1 : 0;
+        di->AffinitizePerfSet = 0;
+        di->WorstCaseTransitionLatency = 1000;
+        di->WorstCaseTransitionOverhead = 1000;
+        rec->Did0 = (ULONG)di->CoordinationType |
+                    ((ULONG)di->IdleProcessorsDiscounted << 8) |
+                    ((ULONG)di->SchedulerDirectedTransitionsSupported << 16) |
+                    ((ULONG)di->AffinitizePerfSet << 24);
+        rec->Did1 = (di->WorstCaseTransitionLatency << 16) |
+                    (di->WorstCaseTransitionOverhead & 0xffffu);
+        return TRUE;
+    }
+    case PEP_NOTIFY_PPM_QUERY_DISCRETE_PERF_STATES: {
+        /* Should not be queried when DiscretePerformanceStateCount == 0. Record + decline. */
+        return FALSE;
+    }
+    case PEP_NOTIFY_PPM_PERF_SET_STATE: {
+        /* Only valid for scheduler-directed discrete states (not advertised). Record + decline. */
+        const volatile UCHAR *b = (const volatile UCHAR *)Data;
+        rec->State0 = b[0];
+        rec->State1 = b[1];
+        rec->State2 = b[2];
+        rec->State3 = b[3];
+        __atomic_add_fetch(&rec->StateCnt, 1, __ATOMIC_RELAXED);
+        return FALSE;
+    }
+    default:
+        return FALSE;
+    }
+}
+
+static VOID OdinPepRegister(VOID) {
+    PEP_INFORMATION pi;
+    PEP_KERNEL_INFORMATION_V2 ki;
+    NTSTATUS st;
+    LONG prev;
+
+    /* Attempt registration once; called only after IRP_MN_START_DEVICE succeeds. */
+    prev = __atomic_exchange_n(&g_PepRegAttempts, 1, __ATOMIC_SEQ_CST);
+    if (prev != 0)
+        return;
+    MemZero(&pi, sizeof pi);
+    MemZero(&ki, sizeof ki);
+    pi.Version = 2;
+    pi.Size = (USHORT)sizeof(pi);
+    pi.AcceptDeviceNotification = (PVOID)OdinPepAcceptDevice;
+    pi.AcceptProcessorNotification = (PVOID)OdinPepAcceptProcessor;
+    pi.AcceptAcpiNotification = NULL;
+    ki.Version = 2;
+    ki.Size = (USHORT)sizeof(ki);
+    st = PoFxRegisterPluginEx(&pi, 1, &ki);
+    g_PepRegStatus = (LONG)st;
+    if (NT_SUCCESS(st))
+        g_PepPlugin = ki.Plugin;
+    LogCall("PEP_REG", (ULONGLONG)(ULONG)g_PepRegAttempts, (ULONGLONG)(ULONG)st,
+            ((ULONGLONG)pi.Version << 32) | pi.Size,
+            ((ULONGLONG)ki.Version << 32) | ki.Size);
+    LogCall("PEP_REG2", (ULONGLONG)(ULONG_PTR)ki.Plugin, (ULONGLONG)(ULONG_PTR)g_PepPlugin,
+            ((ULONGLONG)PEP_V16_PERF_SUPPORTED << 32) | PEP_V16_SCHED_DIRECTED, 0);
+}
+
+static VOID OdinPepLogSummary(VOID) {
+    LogCall("PEP_SUM", (ULONGLONG)(ULONG)g_PepRegAttempts, (ULONGLONG)(ULONG)g_PepRegStatus,
+            (ULONGLONG)(ULONG_PTR)g_PepPlugin, (ULONGLONG)(ULONG)g_PepBadHandle);
+    for (ULONG i = 1; i < 64u; ++i) {
+        ULONG c = g_PepNotifCnt[i];
+        if (c)
+            LogCall("PEP_NOTIF", i, c, g_PepLastArg0[i], g_PepLastArg1[i]);
+    }
+    for (ULONG i = 1; i < 64u; ++i) {
+        if (g_PepNotifCnt[i] && g_PepHandleRaw[i]) {
+            ULONGLONG h = g_PepHandleRaw[i];
+            LogCall("PEP_HNDL", i, (ULONG)(h >> 32), (ULONG)(h & 0xffffffffu), 0);
+        }
+    }
+    LogCall("PEP_MODE", PEP_V16_PERF_SUPPORTED, PEP_V16_SCHED_DIRECTED, 0, 0);
+    for (ULONG i = 1; i < 64u; ++i) {
+        ULONG c = g_PepDevNotifCnt[i];
+        if (c)
+            LogCall("PEP_DEVNOTIF", i, c, g_PepDevDataRaw[i], 0);
+    }
+    for (ULONG c = 0; c < 8u; ++c) {
+        PEP_CPU_REC *r = &g_PepCpu[c];
+        if (!r->QueryCnt && !r->SetCnt && !r->StateCnt)
+            continue;
+        LogCall("PEP_CPU", ((ULONGLONG)c << 32) | (r->Uid & 0xffffffffu),
+                ((ULONGLONG)r->Dom << 32) | r->Caps0,
+                ((ULONGLONG)r->QueryCnt << 32) | r->SetCnt,
+                ((ULONGLONG)r->StateCnt << 32) | r->Caps1);
+        LogCall("PEP_CAP", ((ULONGLONG)c << 32) | r->Dom,
+                ((ULONGLONG)r->Highest << 32) | r->Nominal,
+                ((ULONGLONG)r->LowNL << 32) | r->Lowest,
+                ((ULONGLONG)r->Members << 32) | r->DomId);
+        LogCall("PEP_CON", c, r->Guaranteed, r->Reasons, 0);
+        LogCall("PEP_SET", c,
+                ((ULONGLONG)r->SetMin << 32) | r->SetMax,
+                ((ULONGLONG)r->SetDesired << 32) | r->SetCnt,
+                ((ULONGLONG)r->SetTW << 32) | r->SetTol);
+        LogCall("PEP_DOMINFO", c, r->DomId, r->Did0, r->Did1);
+        if (r->RawHandle)
+            LogCall("PEP_HCPU", c, (ULONG)(r->RawHandle >> 32), (ULONG)(r->RawHandle & 0xffffffffu), 0);
+        if (r->StateCnt) {
+            LogCall("PEP_STATE", c,
+                    ((ULONGLONG)r->State0 << 24) | ((ULONGLONG)r->State1 << 16) |
+                    ((ULONGLONG)r->State2 << 8) | r->State3,
+                    r->StateCnt, 0);
+        }
+    }
+}
+
+static NTSTATUS PnpSyncCompletion(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context) {
+    (void)DeviceObject;
+    (void)Irp;
+    KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+static NTSTATUS ForwardPnpSync(PFDO_EXT ext, PIRP Irp) {
+    KEVENT evt;
+    KeInitializeEvent(&evt, SynchronizationEvent, FALSE);
+
+    /* CopyCurrentIrpStackLocationToNext */
+    PIO_STACK_LOCATION cur = IoGetCurrentIrpStackLocation(Irp);
+    PIO_STACK_LOCATION nxt = cur - 1;
+    MemCopy(nxt, cur, offsetof(IO_STACK_LOCATION, DeviceObject));
+    nxt->Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
+    nxt->CompletionRoutine = (PVOID)PnpSyncCompletion;
+    nxt->Context = &evt;
+
+    NTSTATUS st = IoCallDriver(ext->Lower, Irp);
+    if (st == STATUS_PENDING) {
+        KeWaitForSingleObject(&evt, Executive, KernelMode, FALSE, NULL);
+        st = Irp->IoStatus.Status;
+    }
+    return st;
+}
+
+static NTSTATUS OdinPepAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Pdo) {
+    PDEVICE_OBJECT fdo = NULL;
+    NTSTATUS st = IoCreateDevice(DriverObject, sizeof(FDO_EXT), NULL,
+                                 FILE_DEVICE_UNKNOWN, 0, FALSE, &fdo);
+    if (!NT_SUCCESS(st) || !fdo) {
+        LogCall("ADDDEV_FAIL", (ULONGLONG)(ULONG)st, 0, 0, 0);
+        return st;
+    }
+    PFDO_EXT ext = (PFDO_EXT)fdo->DeviceExtension;
+    MemZero(ext, sizeof(*ext));
+    ext->Magic = FDO_MAGIC;
+    ext->Pdo = Pdo;
+    ext->Lower = IoAttachDeviceToDeviceStack(fdo, Pdo);
+    if (!ext->Lower) {
+        IoDeleteDevice(fdo);
+        LogLine("ADDDEV_ATTACH_FAIL");
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    NTSTATUS stIf = IoRegisterDeviceInterface(Pdo, &GUID_QCOM_PEP_INTERFACE, NULL, &ext->SymLink);
+    NTSTATUS stIcb = IoRegisterDeviceInterface(Pdo, &GUID_QCOM_PEP_ICB, NULL, &ext->SymLinkIcb);
+    NTSTATUS stRes = IoRegisterDeviceInterface(Pdo, &GUID_QCOM_PEP_RES, NULL, &ext->SymLinkRes);
+    LogCall("ADDDEV_OK", (ULONGLONG)(ULONG_PTR)fdo, (ULONGLONG)(ULONG_PTR)Pdo,
+            (ULONGLONG)(ULONG)stIf, (ULONGLONG)(ULONG)stIcb);
+    LogCall("ADDDEV_IFRES", (ULONGLONG)(ULONG)stRes, (ULONGLONG)(ULONG_PTR)ext->SymLinkRes.Buffer, 0, 0);
+
+    fdo->Flags |= DO_BUFFERED_IO | DO_POWER_PAGABLE;
+    fdo->Flags &= ~DO_DEVICE_INITIALIZING;
+    /* v16: PEP plugin registration is deferred to IRP_MN_START_DEVICE. */
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS DispatchCreateClose(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+    if (sp->MajorFunction == IRP_MJ_CREATE) {
+        LONG c = __atomic_add_fetch(&g_CreateCnt, 1, __ATOMIC_SEQ_CST);
+        if (c <= 64) LogCall("CREATE", (ULONGLONG)c, IsFdo(DeviceObject) ? 1 : 0, 0, 0);
+    }
+    Irp->IoStatus.Status = STATUS_SUCCESS;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS HandleQueryInterface(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+    const QI_PARAMS *qi = (const QI_PARAMS *)&sp->Parameters.Others;
+    const GUID *guid = qi->InterfaceType;
+    USHORT reqSize = qi->Size;
+    USHORT reqVer = qi->Version;
+    PINTERFACE iface = qi->Interface;
+    NTSTATUS st;
+
+    __atomic_add_fetch(&g_QiCnt, 1, __ATOMIC_SEQ_CST);
+    if (guid) LogGuid(IsFdo(DeviceObject) ? "QI_FDO" : "QI", guid, reqSize, reqVer);
+    else LogLine("QI null-guid");
+
+    if (iface && reqSize >= sizeof(INTERFACE)) {
+        MemZero(iface, reqSize);
+        iface->Size = reqSize;
+        iface->Version = reqVer;
+        iface->Context = (PVOID)DeviceObject;
+        iface->InterfaceReference = StubRef;
+        iface->InterfaceDereference = StubDeref;
+
+        ULONG nSlots = (reqSize - (ULONG)sizeof(INTERFACE)) / (ULONG)sizeof(PVOID);
+        PVOID *slots = (PVOID *)((PUCHAR)iface + sizeof(INTERFACE));
+        ULONG maxSlots = (ULONG)(sizeof(g_StubTable) / sizeof(g_StubTable[0]));
+        BOOLEAN isIcb = GuidEq(guid, &GUID_QCOM_PEP_ICB);
+        BOOLEAN isAcd = GuidEq(guid, &GUID_QCOM_PEP_ACD);
+        BOOLEAN isRes = GuidEq(guid, &GUID_QCOM_PEP_RES);
+        for (ULONG i = 0; i < nSlots; ++i) {
+            if (isIcb) {
+                if (i == 0) slots[i] = (PVOID)IcbGetRouteBcms;
+                else if (i == 1) slots[i] = (PVOID)IcbGetRouteCount;
+                else slots[i] = (PVOID)IcbFailStub;
+            } else if (isAcd) {
+                slots[i] = (PVOID)IcbFailStub;
+            } else if (isRes) {
+                slots[i] = (i == 0) ? (PVOID)AcdResStub : (PVOID)IcbFailStub;
+            } else {
+                slots[i] = g_StubTable[i < maxSlots ? i : (maxSlots - 1)];
+            }
+        }
+        st = STATUS_SUCCESS;
+    } else {
+        st = STATUS_INVALID_PARAMETER;
+    }
+
+    Irp->IoStatus.Status = st;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return st;
+}
+
+static NTSTATUS DispatchPnp(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+    UCHAR mn = sp->MinorFunction;
+
+    if (mn == IRP_MN_QUERY_INTERFACE) {
+        if (IsFdo(DeviceObject)) {
+            PFDO_EXT ext = (PFDO_EXT)DeviceObject->DeviceExtension;
+            const QI_PARAMS *qi = (const QI_PARAMS *)&sp->Parameters.Others;
+            if (qi->InterfaceType) LogGuid("QI_FDO_IN", qi->InterfaceType, qi->Size, qi->Version);
+            NTSTATUS st = ForwardPnpSync(ext, Irp);
+            if (NT_SUCCESS(st)) {
+                Irp->IoStatus.Status = st;
+                IoCompleteRequest(Irp, IO_NO_INCREMENT);
+                return st;
+            }
+        }
+        return HandleQueryInterface(DeviceObject, Irp);
+    }
+
+    if (!IsFdo(DeviceObject)) {
+        NTSTATUS st = Irp->IoStatus.Status;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return st;
+    }
+
+    PFDO_EXT ext = (PFDO_EXT)DeviceObject->DeviceExtension;
+    if (mn == IRP_MN_START_DEVICE) {
+        NTSTATUS st = ForwardPnpSync(ext, Irp);
+        if (NT_SUCCESS(st) && ext->SymLink.Buffer) {
+            OdinPowerOnGpu();
+            NTSTATUS st2 = IoSetDeviceInterfaceState(&ext->SymLink, TRUE);
+            NTSTATUS st3 = ext->SymLinkIcb.Buffer ? IoSetDeviceInterfaceState(&ext->SymLinkIcb, TRUE) : STATUS_UNSUCCESSFUL;
+            NTSTATUS st4 = ext->SymLinkRes.Buffer ? IoSetDeviceInterfaceState(&ext->SymLinkRes, TRUE) : STATUS_UNSUCCESSFUL;
+            LogCall("FDO_START_OK", (ULONGLONG)(ULONG)st, (ULONGLONG)(ULONG)st2, (ULONGLONG)(ULONG)st3, (ULONGLONG)(ULONG)st4);
+            OdinPepRegister();
+        } else {
+            LogCall("FDO_START_DONE", (ULONGLONG)(ULONG)st, 0, 0, 0);
+        }
+        Irp->IoStatus.Status = st;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return st;
+    }
+
+    if (mn == IRP_MN_REMOVE_DEVICE) {
+        if (ext->SymLink.Buffer) {
+            IoSetDeviceInterfaceState(&ext->SymLink, FALSE);
+            RtlFreeUnicodeString(&ext->SymLink);
+            ext->SymLink.Buffer = NULL;
+        }
+        if (ext->SymLinkIcb.Buffer) {
+            IoSetDeviceInterfaceState(&ext->SymLinkIcb, FALSE);
+            RtlFreeUnicodeString(&ext->SymLinkIcb);
+            ext->SymLinkIcb.Buffer = NULL;
+        }
+        if (ext->SymLinkRes.Buffer) {
+            IoSetDeviceInterfaceState(&ext->SymLinkRes, FALSE);
+            RtlFreeUnicodeString(&ext->SymLinkRes);
+            ext->SymLinkRes.Buffer = NULL;
+        }
+        PDEVICE_OBJECT lower = ext->Lower;
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        IoSkipCurrentIrpStackLocation(Irp);
+        NTSTATUS st = IoCallDriver(lower, Irp);
+        IoDetachDevice(lower);
+        IoDeleteDevice(DeviceObject);
+        return st;
+    }
+
+    if (mn == 0x01 || mn == 0x03 || mn == 0x04 || mn == 0x05 || mn == 0x06 || mn == 0x17) {
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+    }
+    IoSkipCurrentIrpStackLocation(Irp);
+    return IoCallDriver(ext->Lower, Irp);
+}
+
+static NTSTATUS DispatchPower(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    PoStartNextPowerIrp(Irp);
+    if (IsFdo(DeviceObject)) {
+        PFDO_EXT ext = (PFDO_EXT)DeviceObject->DeviceExtension;
+        IoSkipCurrentIrpStackLocation(Irp);
+        return PoCallDriver(ext->Lower, Irp);
+    }
+    Irp->IoStatus.Status = STATUS_SUCCESS;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS DispatchSysCtrl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    if (IsFdo(DeviceObject)) {
+        PFDO_EXT ext = (PFDO_EXT)DeviceObject->DeviceExtension;
+        IoSkipCurrentIrpStackLocation(Irp);
+        return IoCallDriver(ext->Lower, Irp);
+    }
+    NTSTATUS st = Irp->IoStatus.Status;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return st;
+}
+
+static NTSTATUS DispatchIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+    ULONG code = sp->Parameters.DeviceIoControl.IoControlCode;
+    ULONG inLen = sp->Parameters.DeviceIoControl.InputBufferLength;
+    ULONG outLen = sp->Parameters.DeviceIoControl.OutputBufferLength;
+
+    if (code == IOCTL_ODINPEP_READLOG) {
+        if (g_QcdxBuf && g_QcdxCap > 0) {
+            UCHAR *buf = g_QcdxBuf;
+            ULONG cap = g_QcdxCap;
+            ULONG baseLo = (ULONG)g_QcdxBase;
+            g_QcdxBuf = NULL;
+            LogLine("--- QCDX CH0 TRACE ---");
+            for (ULONG i = 0; i < cap; ++i) {
+                const UCHAR *e = buf + i * QCDX_ENTRY_SIZE;
+                ULONGLONG ts = *(const ULONGLONG *)(e + 0x00);
+                ULONG seq    = *(const ULONG *)(e + 0x08);
+                ULONG lrLo   = *(const ULONG *)(e + 0x0c);
+                ULONG stVal  = *(const ULONG *)(e + 0x10);
+                ULONG tid    = *(const ULONG *)(e + 0x24);
+                if (ts == 0 && seq == 0 && tid == 0) continue;
+                ULONG rva = lrLo - baseLo;
+                LogCall("QTRC", ((ULONGLONG)seq << 32) | tid, stVal, rva,
+                        ((ULONGLONG)(*(const ULONG *)(e + 0x14)) << 32) | (*(const ULONG *)(e + 0x18)));
+            }
+        }
+        OdinPepLogSummary();
+        KIRQL irql = KeAcquireSpinLockRaiseToDpc(&g_LogLock);
+        ULONG copyLen = 0;
+        if (Irp->AssociatedIrp.SystemBuffer && outLen > 0) {
+            copyLen = (g_LogLen < outLen) ? g_LogLen : outLen;
+            if (copyLen > 0) MemCopy(Irp->AssociatedIrp.SystemBuffer, g_Log, copyLen);
+        }
+        KeReleaseSpinLock(&g_LogLock, irql);
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        Irp->IoStatus.Information = copyLen;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
+    }
+
+    if (code == IOCTL_ODINPEP_EPSS) {
+        EPSS_RESP resp;
+        MemZero(&resp, sizeof(resp));
+        if (inLen >= sizeof(EPSS_REQ) && Irp->AssociatedIrp.SystemBuffer) {
+            EPSS_REQ req;
+            MemCopy(&req, Irp->AssociatedIrp.SystemBuffer, sizeof(req));
+            ULONG d = req.Domain;
+            if (d < 3 && g_EpssMap[d]) {
+                UCHAR *b = g_EpssMap[d];
+                if (req.Op == 1) {
+                    Wr32(b, 0x320, req.Val);
+                    if (g_EpssDcvs[d] & 1) {
+                        for (ULONG j = 1; j < g_EpssNcores[d]; ++j)
+                            Wr32(b, 0x320 + j * 4, req.Val);
+                    }
+                    KeStallExecutionProcessor(50);
+                    LONG lc = __atomic_add_fetch(&g_EpssIoctlLogs, 1, __ATOMIC_SEQ_CST);
+                    if (lc <= 16) LogCall("EPSS_IOCW", d, req.Val, Rd32(b, 0x320), Rd32(b, 0x20));
+                }
+                resp.Enable = Rd32(b, 0x0);
+                resp.Dcvs = Rd32(b, 0xb0);
+                resp.Perf = Rd32(b, 0x320);
+                resp.Perf1 = Rd32(b, 0x324);
+                resp.Perf2 = Rd32(b, 0x328);
+                resp.Perf3 = Rd32(b, 0x32c);
+                resp.DomState = Rd32(b, 0x20);
+                resp.Target = g_EpssTarget[d];
+                resp.FixCnt = (ULONG)g_EpssFixCnt;
+                resp.WatchLogs = (ULONG)g_EpssWatchLogs;
+                resp.Valid = 1;
+            } else {
+                resp.Status = 1;
+            }
+        } else {
+            resp.Status = 2;
+        }
+        ULONG copyLen = 0;
+        if (Irp->AssociatedIrp.SystemBuffer && outLen > 0) {
+            copyLen = outLen < (ULONG)sizeof(resp) ? outLen : (ULONG)sizeof(resp);
+            MemCopy(Irp->AssociatedIrp.SystemBuffer, &resp, copyLen);
+        }
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        Irp->IoStatus.Information = copyLen;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
+    }
+
+    LONG c = __atomic_add_fetch(&g_IoctlCnt, 1, __ATOMIC_SEQ_CST);
+    if (c <= 128) {
+        LogCall(sp->MajorFunction == IRP_MJ_INTERNAL_DEVICE_CONTROL ? "IIOCTL" : "IOCTL",
+                code, inLen, outLen, IsFdo(DeviceObject) ? (0x10000ULL | (ULONGLONG)c) : (ULONGLONG)c);
+    }
+    Irp->IoStatus.Status = STATUS_SUCCESS;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS DispatchDefault(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    (void)DeviceObject;
+    Irp->IoStatus.Status = STATUS_SUCCESS;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return STATUS_SUCCESS;
+}
+
+static BOOLEAN ContainsSub(const CHAR *hay, ULONG len, const CHAR *sub) {
+    ULONG slen = 0;
+    while (sub[slen]) ++slen;
+    if (slen == 0 || len < slen) return FALSE;
+    for (ULONG i = 0; i + slen <= len; ++i) {
+        ULONG j = 0;
+        while (j < slen && hay[i + j] == sub[j]) ++j;
+        if (j == slen) return TRUE;
+    }
+    return FALSE;
+}
+
+static VOID DbgCallback(PANSI_STRING Output, ULONG ComponentId, ULONG Level) {
+    (void)ComponentId;
+    (void)Level;
+    if (!Output || !Output->Buffer || Output->Length == 0) return;
+    ULONG len = Output->Length;
+    if (len > 220) len = 220;
+    if (!ContainsSub(Output->Buffer, len, "Smmu") &&
+        !ContainsSub(Output->Buffer, len, "SMMU") &&
+        !ContainsSub(Output->Buffer, len, "PIL") &&
+        !ContainsSub(Output->Buffer, len, "Error") &&
+        !ContainsSub(Output->Buffer, len, "QCDX")) {
+        return;
+    }
+    LONG c = __atomic_add_fetch(&g_DbgCnt, 1, __ATOMIC_SEQ_CST);
+    if (c > 80) return;
+    CHAR buf[256];
+    ULONG n = FmtStr(buf, "DBG: ");
+    for (ULONG i = 0; i < len && n < 252; ++i) {
+        CHAR ch = Output->Buffer[i];
+        if (ch == '\r' || ch == '\n') continue;
+        buf[n++] = (ch >= 0x20 && ch < 0x7f) ? ch : '.';
+    }
+    buf[n++] = '\r';
+    buf[n++] = '\n';
+    LogAppendRaw(buf, n);
+}
+
+static VOID DriverUnload(PDRIVER_OBJECT DriverObject) {
+    UNICODE_STRING sym;
+    (void)DriverObject;
+    DbgSetDebugPrintCallback(DbgCallback, FALSE);
+    RtlInitUnicodeString(&sym, L"\\DosDevices\\QCOM_PEPDriver");
+    IoDeleteSymbolicLink(&sym);
+    if (g_DevObj) {
+        IoDeleteDevice(g_DevObj);
+        g_DevObj = NULL;
+    }
+}
+
+NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
+    UNICODE_STRING devName, symName;
+    NTSTATUS st;
+    (void)RegistryPath;
+
+    KeInitializeSpinLock(&g_LogLock);
+    LogLine("odinpep v16 (WDM PnP FDO + CX GPUPWR + ICB + ACD-off + PEP perf-continuous) DriverEntry start");
+    DbgSetDebugPrintCallback(DbgCallback, TRUE);
+
+    for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; ++i) {
+        DriverObject->MajorFunction[i] = DispatchDefault;
+    }
+    DriverObject->MajorFunction[IRP_MJ_CREATE] = DispatchCreateClose;
+    DriverObject->MajorFunction[IRP_MJ_CLOSE] = DispatchCreateClose;
+    DriverObject->MajorFunction[IRP_MJ_CLEANUP] = DispatchCreateClose;
+    DriverObject->MajorFunction[IRP_MJ_PNP] = DispatchPnp;
+    DriverObject->MajorFunction[IRP_MJ_POWER] = DispatchPower;
+    DriverObject->MajorFunction[IRP_MJ_SYSTEM_CONTROL] = DispatchSysCtrl;
+    DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = DispatchIoctl;
+    DriverObject->MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL] = DispatchIoctl;
+    DriverObject->DriverExtension->AddDevice = OdinPepAddDevice;
+    DriverObject->DriverUnload = DriverUnload;
+
+    RtlInitUnicodeString(&devName, L"\\Device\\QCOM_PEPDriver");
+    RtlInitUnicodeString(&symName, L"\\DosDevices\\QCOM_PEPDriver");
+
+    st = IoCreateDevice(DriverObject, 0, &devName, FILE_DEVICE_UNKNOWN, 0, FALSE, &g_DevObj);
+    if (!NT_SUCCESS(st)) {
+        LogCall("IoCreateDevice_FAIL", (ULONGLONG)(ULONG)st, 0, 0, 0);
+        return STATUS_SUCCESS;
+    }
+
+    IoCreateSymbolicLink(&symName, &devName);
+    g_DevObj->Flags |= DO_BUFFERED_IO;
+    g_DevObj->Flags &= ~DO_DEVICE_INITIALIZING;
+
+    LogLine("odinpep \\Device\\QCOM_PEPDriver ready");
+    OdinEpssVote();
+    return STATUS_SUCCESS;
+}

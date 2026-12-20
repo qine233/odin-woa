@@ -1,0 +1,29 @@
+#!/bin/bash
+# llvm-lib wrapper: meson passes /MACHINE:arm for aarch64/arm64ec targets, which
+# llvm-lib rejects.  Rewrite it based on the actual object machine type.
+args=("$@")
+mach=""
+for a in "$@"; do
+  case "$a" in
+    *.obj|*.o)
+      if [ -f "$a" ]; then
+        h=$(od -An -tx1 -N2 "$a" | tr -d ' \n')
+        case "$h" in
+          41a6) mach="arm64ec"; break;;
+          64aa) mach="arm64"; break;;
+          6486) mach="x64"; break;;
+        esac
+      fi
+      ;;
+  esac
+done
+out=()
+for a in "${args[@]}"; do
+  case "$a" in
+    /MACHINE:arm|/machine:arm|/MACHINE:ARM|/machine:ARM|/MACHINE:arm64|/machine:arm64|/MACHINE:ARM64|/machine:ARM64|/MACHINE:arm64ec|/machine:arm64ec|/MACHINE:ARM64EC|/machine:ARM64EC)
+      if [ -n "$mach" ]; then out+=("/MACHINE:$mach"); else out+=("/MACHINE:arm64"); fi
+      ;;
+    *) out+=("$a");;
+  esac
+done
+exec /opt/homebrew/opt/llvm/bin/llvm-lib "${out[@]}"

@@ -1,0 +1,83 @@
+#!/bin/bash
+# clang-cl wrapper for cross-compiling Mesa from a POSIX host.
+#
+#  * clang-cl mistakes absolute POSIX paths ("/Users/.../foo.c") for "/U" options,
+#    so existing absolute file arguments are rewritten as relative paths.
+#  * macOS posix_spawn() refuses to launch a bare "link.exe", which is exactly how
+#    clang-cl invokes its linker, so any command containing /link is split: sources
+#    are compiled with clang-cl, then everything is linked with lld-link directly.
+export MESA_ZLIB_LIBDIR="${MESA_ZLIB_LIBDIR:-$(cd "$(dirname "$0")/.." && pwd)/zlib-obj}"
+exec python3 - "$@" <<'PY'
+import os, subprocess, sys
+
+REAL = "/opt/homebrew/opt/llvm/bin/clang-cl"
+LLD = "/opt/homebrew/bin/lld-link"
+SRC = (".c", ".cc", ".cpp", ".cxx", ".m")
+BASE = ["-imsvc/tmp/winsdk-arm64/crt/include",
+        "-imsvc/tmp/winsdk-arm64/sdk/include/ucrt",
+        "-imsvc/tmp/winsdk-arm64/sdk/include/um",
+        "-imsvc/tmp/winsdk-arm64/sdk/include/shared",
+        "-imsvc/tmp/wdk-arm64/c/Include/10.0.26100.0/um",
+        "-imsvc/tmp/wdk-arm64/c/Include/10.0.26100.0/shared",
+        "-imsvc/tmp/mesa/subprojects/zlib-1.3.1"]
+
+def rel(a):
+    return os.path.relpath(a, os.getcwd()) if os.path.isabs(a) else a
+
+def fix(a):
+    return rel(a) if a.startswith("/") and os.path.exists(a) else a
+
+args = [a for a in sys.argv[1:] if not a.startswith("-fuse-ld=")]
+
+if "/link" not in args:
+    os.execv(REAL, [REAL] + [fix(a) for a in args] + BASE)
+
+# compile-only ("... /c ... /link"): clang-cl just ignores the /link separator
+if "/c" in args or "/C" in args:
+    os.execv(REAL, [REAL] + [fix(a) for a in args if a != "/link"] + BASE)
+
+i = args.index("/link")
+left, right = args[:i], args[i + 1:]
+
+out, objs, libs, flags, srcs = None, [], [], [], []
+for a in left:
+    low = a.lower()
+    if low == "/link":
+        continue
+    if low.startswith("/fe"):
+        out = a[3:].lstrip(":")
+    elif low in ("/dll", "/nodefaultlib"):
+        flags.append(a)
+    elif (os.path.isabs(a) and os.path.exists(a)) or not a.startswith(("/", "-", "@")):
+        if low.endswith(SRC):
+            srcs.append(a)
+        elif low.endswith((".obj", ".o", ".res", ".def")):
+            objs.append(a)
+        elif low.endswith((".lib", ".a")):
+            libs.append(a)
+        else:
+            objs.append(a)
+    else:
+        flags.append(a)          # keep every compiler switch for the compile step
+    if False:
+        srcs.append(a)
+
+compile_flags = [f for f in flags if not f.lower().startswith(("/fe", "/fo"))]
+for s in srcs:
+    obj = rel(os.path.abspath(s)) + ".obj"
+    cmd = [REAL] + compile_flags + BASE + ["/c", "/Fo" + obj, rel(os.path.abspath(s))]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.stderr.write(r.stdout + r.stderr)
+        sys.exit(r.returncode)
+    objs.append(obj)
+
+cmd = [LLD, "/NOLOGO"] + [f for f in flags if f.lower() in ("/dll", "/nodefaultlib")]
+if out:
+    cmd.append("/OUT:" + rel(os.path.abspath(out)))
+cmd += [fix(a) for a in objs] + [fix(a) for a in libs] + [fix(a) for a in right]
+# meson caches the cross file, so c_link_args changes never reach build.ninja.  Inject
+# our hand-built aarch64 zlib here instead (freedreno/rd_output needs gz* symbols).
+cmd += ["/libpath:" + os.environ.get("MESA_ZLIB_LIBDIR", "mesa-build/zlib-obj"), "zlib.lib"]
+os.execv(LLD, cmd)
+PY

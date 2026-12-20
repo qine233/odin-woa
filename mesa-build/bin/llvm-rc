@@ -1,0 +1,8 @@
+#!/bin/bash
+# llvm-rc wrapper: add the xwin SDK include roots so .rc files can find winver.h etc.
+exec /opt/homebrew/opt/llvm/bin/llvm-rc \
+  -I /tmp/winsdk-arm64/sdk/include/um \
+  -I /tmp/winsdk-arm64/sdk/include/shared \
+  -I /tmp/winsdk-arm64/sdk/include/ucrt \
+  -I /tmp/winsdk-arm64/crt/include \
+  "$@"

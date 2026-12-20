@@ -1,29 +1,47 @@
 # Xiaomi MIX 4 (`odin`) — Windows 11 ARM64 (WoA)
 
-Windows 11 Pro 24H2 ARM64 bring-up for **Xiaomi MIX 4 (`odin`, SM8350-AC / Snapdragon 888+)**, including a from-scratch native ARM64 Windows HID multi-touch driver (`odintouch.sys`), custom UEFI initialization (`OdinTouchInitDxe`), ACPI SSDTs, and build/hive-editing scripts.
+Windows 11 Pro 24H2 ARM64 bring-up for **Xiaomi MIX 4 (`odin`, SM8350-AC / Snapdragon 888+)**, including a from-scratch native ARM64 Windows HID multi-touch driver (`odintouch.sys`), custom UEFI initialization (`OdinTouchInitDxe`), ACPI SSDTs, an Adreno 660 WDDM miniport (`Q2qA660Pnp`), Mesa Topaz/freedreno user-mode drivers (D3D10/D3D11/OpenGL), an experimental PEP/CPU-frequency plugin (`odinpep`), and build/hive-editing/diagnostic scripts.
+
+> **Snapshot:** 2026-12-21. See [`docs/ARCHIVE.md`](docs/ARCHIVE.md) for the archive scope, verified status, and what is intentionally kept out of git (vendor drivers/firmware, binaries, images, certificates, large logs). Detailed history is in [`docs/odin-bringup-log.md`](docs/odin-bringup-log.md), [`docs/odin-progress.md`](docs/odin-progress.md) and [`docs/odin-pending-features.md`](docs/odin-pending-features.md).
 
 ## Current Status
 
 | Component | Status | Notes |
 | --- | --- | --- |
-| **Display (1080×2400)** | Working | Full-screen `SimpleFbDxe` + Windows `BasicDisplay.sys` |
-| **Touchscreen (ST FTM5 / `st_fts_k8`)** | Working | Native 10-finger HID miniport [`odintouch.sys`](odintouch/odintouch.c) over `qupv3_se11_spi@0x00A8C000`, direct RPMh `ldoc2` (1.8V) + TLMM `AVDD` (GPIO 132) + GCC SE11 clocks; strict `0x13/0x23/0x33` + `FTS_TOUCH_FINGER` filtering |
-| **Volume +/- & Power Buttons** | Working | Integrated into [`odintouch.sys`](odintouch/odintouch.c) via read-only SPMI PMIC arbiter observer ([`OdinSpmiKeys.h`](odintouch/OdinSpmiKeys.h)), reporting standard Windows HID Consumer Control (Volume +/-) & System Control (Power) |
+| **Display (1080×2400)** | Working | Full-screen `SimpleFbDxe` + Windows `BasicDisplay.sys`, and accelerated display paths through `Q2qA660Pnp` |
+| **Touchscreen (ST FTM5 / `st_fts_k8`)** | Partial | Native 10-finger HID miniport [`odintouch.sys`](odintouch/odintouch.c) loads and reports touch; landscape/portrait coordinate offset reported by the user is still open (self-test driver not yet verified) |
+| **Volume +/- & Power Buttons** | Working | Integrated into [`odintouch.sys`](odintouch/odintouch.c) via read-only SPMI PMIC arbiter observer ([`OdinSpmiKeys.h`](odintouch/OdinSpmiKeys.h)); reports Windows HID Consumer/System Control |
 | **UFS Storage** | Working | Native Windows UFS on `sda34` (`win`) + `sda33` (`esp`) |
-| **xHCI USB Controller (`PNP0D10`)** | Partial | `USBXHCI.SYS` + `UsbHub3.sys` load and start cleanly (`PORTSC1/2` powered), but Type-C 5V OTG VBUS requires ADSP (`PMIC GLINK` / `qcusbcucsi8350`), which depends on `qcpep8350` |
-| **Onboard Wi-Fi (QCA6490 / WCN6855)** | Blocked on `qcpep` | Hardware confirmed on `pcie@1c00000` (`PCI0`) with firmware (`amss.bin`, `bdwlan.e*`) in `modem_a`; `qcppx8350` + `pci.sys` start without `qcpep`, but ECAM `0x60000000` faults unless `PCIE_0_GDSC` is powered via `qcpep8350` |
-| **4G/5G (MPSS) & Modern Standby (Sleep)** | Blocked on `qcpep` | Require `qcpep8350` + `qcpil` / `qcdx8350` |
-| **`qcpep8350` / `ClockDxe`** | Blocked | `ClockDxe.efi` hangs during load even with stock `DisplayDxe` + `CPRDxe` + `Panel_K8` XML (`USE_CUSTOM_DISPLAY_DRIVER=1`), and `qcpep8350.sys` triggers the same SoC lockup in Windows — pointing to an SM8350-AC (`odin`) XBL/RPMh/ClockBSP handoff mismatch |
+| **Onboard Wi-Fi (QCA6490 / WCN6855)** | Working | 2.4 GHz / 5 GHz interface starts; `netsh wlan` shows WLAN |
+| **GPU — Adreno 660 WDDM KMD (`Q2qA660Pnp`)** | Working (core paths) | GMU/ZAP/SQE bring-up, display scanout, D3D10/D3D11/OpenGL UMD interface and hw video firmware path in [`kmd/q2qa660/`](kmd/q2qa660/); GPU firmware arrays are generated locally, not committed |
+| **GPU — D3D10 / D3D11 (Mesa Topaz UMD)** | Working, gaps remain | D3D11 FL11_0 device, SM5 shaders, swapchain, compute/UAV/draw/readback and ANGLE D3D11 HW verified on device; latest probe has known failing cases (T20/T20a/b typed UAV load, T24b). Sources archived as patches in [`mesa-build/patches/`](mesa-build/patches/) |
+| **GPU — OpenGL (Mesa freedreno WGL)** | Working | ARM64 + x64/ARM64EC (ARM64X) three-DLL package verified on device (`GL_RENDERER=FD660`, Mesa 24.3.0-devel); see [`docs/odin-mesa-gl-demo.png`](docs/odin-mesa-gl-demo.png) |
+| **GPU — Vulkan (Turnip)** | Experimental | Device enumeration works; stage6 hangs the system — not part of automated tests |
+| **GPU — D3D12** | Not implemented | Requires stable Vulkan + ARM64EC vkd3d-proton/DXVK or a vendor-driver route |
+| **Genshin Impact (原神)** | In progress | First reached the login/agreement page (`LoginMainPageContext OnAgreement`); process exits with `0xC0000374` (HEAP_CORRUPTION), root cause open |
+| **Hardware video decode** | Unverified | Venus firmware found/deployed offline; no on-device decode verification yet |
+| **CPU frequency / PEP (`odinpep`)** | In progress | Experimental PEP plugin `kmd/odinpep/odinpep.c` (v18). v17e live kernel log was recovered from NTFS MFT record 2659 (see [`docs/evidence/peplog_h47_resident.txt`](docs/evidence/peplog_h47_resident.txt)); it shows EPSS/OPPS setup running, then the boot resets before user-mode. v18 signed driver was built and round H48 scripts prepared, **not yet deployed** |
+| **Audio (ADSP / speakers / mic)** | Blocked | qcsubsys patched and ADSP/AUCD stack loads; blocked in `qcadcm` callback (`state != 5`) |
+| **4G/5G (MPSS), Bluetooth, xHCI host OTG** | Blocked / Partial | USB xHCI controller starts but OTG VBUS needs ADSP/GLINK; Bluetooth start hangs; modem not started |
+| **Sensors / Camera / GNSS / NPU** | Not started | — |
 
 ## Repository Layout
 
-- [`odintouch/`](odintouch/) — Native ARM64 Windows HID touchscreen miniport driver (`odintouch.c`, `wdm_min.h`, `odintouch.inf`, `build.sh`, `.def` import stubs, `loaddrv.c` WinPE loader test)
+- [`odintouch/`](odintouch/) — Native ARM64 Windows HID touchscreen + keys miniport (`odintouch.c`, `wdm_min.h`, `odintouch.inf`, `build.sh`, `.def` import stubs, `loaddrv.c`)
 - [`uefi/OdinTouchInitDxe/`](uefi/OdinTouchInitDxe/) — UEFI DXE driver initializing QUP1/SE11 clocks, TLMM touch GPIOs, DWC3.1 Host-mode reset, and `UsbPwrCtrlDxe` VBUS hook
-- [`uefi/acpi/`](uefi/acpi/) — `SSDT_TOUCH.asl` (`ACPI\ODIN0001`), `SSDT_USB.asl` (`ACPI\PNP0D10`), and `AcpiTables.inf`
+- [`uefi/acpi/`](uefi/acpi/) — `SSDT_TOUCH.asl` (`ACPI\\ODIN0001`), `SSDT_USB.asl` (`ACPI\\PNP0D10`), and `AcpiTables.inf`
+- [`kmd/`](kmd/) — Kernel-mode experiments and drivers: `q2qa660/` (Adreno 660 WDDM miniport + firmware includes generated by [`tools/gen_kmd_firmware.py`](tools/gen_kmd_firmware.py)), `odinpep/` (PEP plugin v18 + source history), `odinrpmh/`, `dxpatch/`, `kmdod/` (WDDM sample-based), `wds-odin/` (WDS KMDOD sample modifications vs upstream commit `bc62075`), probe/lab drivers (`bootexec`, `gpulab`, `hello`, `lab`, `min`, `odgpu`, `pepprobe`, `primer`, `wdfprobe`), and `kmd/mesa/` GL/Vulkan probes
+- [`mesa-build/`](mesa-build/) — Mesa 24.3.0-devel Topaz/freedreno modifications archived as patches (`patches/mesa-modified-20261221.diff` + `patches/new-files/`), cross-compile configs and LLVM wrapper scripts; full Mesa source is not committed (see [`mesa-build/README.md`](mesa-build/README.md))
+- [`d3dtest/`](d3dtest/), [`diagtools/`](diagtools/) — Windows ARM64 graphics/D3D11/D3D12/GL probe and stress program sources
+- [`tools/`](tools/) — Host-side PE/DSDT/registry/NTFS analysis and raw patch helpers, deployment scripts, `gen_kmd_firmware.py`, `odinctl.sh`; device serial is a placeholder (`ODIN_SERIAL_PLACEHOLDER` / `ANDROID_SERIAL` env)
+- [`analysis/`](analysis/) — PE inspection helper Python scripts (generated `.dis` output is local-only)
+- [`vkprobe/`](vkprobe/), [`umd_stub/`](umd_stub/) — Vulkan probe and minimal UMD stub
+- [`archive/rounds/`](archive/rounds/) — Archived H44–H48 deployment/raw-patch scripts (see [`archive/rounds/README.md`](archive/rounds/README.md))
+- [`docs/`](docs/) — Bring-up log, progress, pending features, audio/driver plans, evidence (`docs/evidence/peplog_h47_resident.txt`), and screenshot
 - [`build-uefi.sh`](build-uefi.sh) — Builds BootShim + `Mu-Silicium` `odinPkg` and packs `out/uefi-odin-woa-DEBUG.img`
-- [`build-win11-image.sh`](build-win11-image.sh) — Builds/prepares the Windows 11 ARM64 image
-- [`win11-work/`](win11-work/) — Unattend XMLs and offline QEMU WinPE registry/BCD editing scripts (`hive-edit/*.cmd`)
-- [`HANDOFF.md`](HANDOFF.md) & [`OPERATIONS.md`](OPERATIONS.md) — Detailed bring-up handoff notes and operation log
+- [`build-win11-image.sh`](build-win11-image.sh), [`build-win25-qemu.sh`](build-win25-qemu.sh) — Windows 11 image preparation and QEMU install scripts
+- [`win11-work/`](win11-work/) — Unattend XMLs and offline WinPE registry/BCD editing scripts (`hive-edit/*.cmd`)
+- [`HANDOFF.md`](HANDOFF.md) & [`OPERATIONS.md`](OPERATIONS.md) — Earlier handoff notes and operation log (kept as historical record)
 
 ## Building `odintouch.sys` (macOS / LLVM)
 
@@ -49,4 +67,4 @@ Prerequisites: Homebrew `llvm`, `lld`, and `osslsigncode`.
 fastboot boot out/uefi-odin-woa-DEBUG.img
 ```
 
-> Never overwrite `boot_a` (Recovery), `xbl`, `abl`, `modem`, or `persist`.
+> Never overwrite `boot_a` (Recovery), `xbl`, `abl`, `modem`, or `persist`. For the GPU/PEP test rounds, the only sanctioned boot path is `fastboot set_active a` + `fastboot boot out/umdtest/roundAUD99/uefi-odin-woa-AUD88.img`; see [`docs/odin-bringup-log.md`](docs/odin-bringup-log.md).

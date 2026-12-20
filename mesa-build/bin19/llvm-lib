@@ -1,0 +1,11 @@
+#!/bin/bash
+# llvm-lib wrapper: meson passes /MACHINE:arm for aarch64 targets, which llvm-lib
+# rejects against arm64 objects.  Rewrite it to /MACHINE:arm64.
+args=()
+for a in "$@"; do
+  case "$a" in
+    /MACHINE:arm|/machine:arm|/MACHINE:ARM|/machine:ARM) args+=("/MACHINE:arm64");;
+    *) args+=("$a");;
+  esac
+done
+exec /opt/homebrew/opt/llvm@19/bin/llvm-lib "${args[@]}"

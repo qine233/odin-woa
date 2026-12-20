@@ -1,0 +1,10 @@
+LIBRARY ntdll.dll
+EXPORTS
+  NtLoadDriver
+  NtUnloadDriver
+  NtCreateKey
+  NtSetValueKey
+  NtClose
+  NtTerminateProcess
+  RtlInitUnicodeString
+  NtFlushKey

@@ -1,0 +1,385 @@
+diff --git a/video/KMDOD/bdd.cxx b/video/KMDOD/bdd.cxx
+index ec36f74..77d7739 100644
+--- a/video/KMDOD/bdd.cxx
++++ b/video/KMDOD/bdd.cxx
+@@ -10,6 +10,13 @@
+ 
+ #include "BDD.hxx"
+ 
++extern VOID OdinTrack(_In_z_ const WCHAR* Name, _In_ ULONG Value);
++extern VOID OdinMark(_In_z_ const char* Tag);
++extern VOID OdinBacklightInit(VOID);
++extern VOID OdinBacklightUninit(VOID);
++extern VOID OdinBacklightLoadConfig(VOID);
++extern "C" VOID OdinGpuLadder(VOID);
++
+ #pragma code_seg("PAGE")
+ 
+ 
+@@ -48,6 +55,8 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
+ {
+     PAGED_CODE();
+ 
++    OdinTrack(L"S2_StartDevice", 1);
++
+     BDD_ASSERT(pDxgkStartInfo != NULL);
+     BDD_ASSERT(pDxgkInterface != NULL);
+     BDD_ASSERT(pNumberOfViews != NULL);
+@@ -60,6 +69,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
+ 
+     // Get device information from OS.
+     NTSTATUS Status = m_DxgkInterface.DxgkCbGetDeviceInformation(m_DxgkInterface.DeviceHandle, &m_DeviceInfo);
++    OdinTrack(L"S3_GetDevInfo", (ULONG)Status);
+     if (!NT_SUCCESS(Status))
+     {
+         BDD_LOG_ASSERTION1("DxgkCbGetDeviceInformation failed with status 0x%I64x",
+@@ -80,13 +90,23 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
+     // This sample driver only uses the frame buffer of the POST device. DxgkCbAcquirePostDisplayOwnership
+     // gives you the frame buffer address and ensures that no one else is drawing to it. Be sure to give it back!
+     Status = m_DxgkInterface.DxgkCbAcquirePostDisplayOwnership(m_DxgkInterface.DeviceHandle, &(m_CurrentModes[0].DispInfo));
++    OdinTrack(L"S4_Acquire", (ULONG)Status);
++    OdinTrack(L"S5_Width", m_CurrentModes[0].DispInfo.Width);
++    OdinTrack(L"S6_Height", m_CurrentModes[0].DispInfo.Height);
++    OdinTrack(L"S7_Stride", m_CurrentModes[0].DispInfo.Pitch);
+     if (!NT_SUCCESS(Status) || m_CurrentModes[0].DispInfo.Width == 0)
+     {
+         // The most likely cause of failure is that the driver is simply not running on a POST device, or we are running
+         // after a pre-WDDM 1.2 driver. Since we can't draw anything, we should fail to start.
+         return STATUS_UNSUCCESSFUL;
+     }
++    OdinBacklightInit();
+     m_Flags.DriverStarted = TRUE;
++    OdinMark("StartOK");
++
++    // C1 power ladder: gated by the one-shot QCDX\Parameters\GpuLadder value,
++    // so an ordinary boot never touches the GPU register windows.
++    OdinGpuLadder();
+     *pNumberOfViews = MAX_VIEWS;
+     *pNumberOfChildren = MAX_CHILDREN;
+ 
+@@ -109,6 +129,8 @@ VOID BASIC_DISPLAY_DRIVER::CleanUp()
+ {
+     PAGED_CODE();
+ 
++    OdinBacklightUninit();
++
+     for (UINT Source = 0; Source < MAX_VIEWS; ++Source)
+     {
+         if (m_CurrentModes[Source].FrameBuffer.Ptr)
+@@ -187,7 +209,12 @@ NTSTATUS BASIC_DISPLAY_DRIVER::QueryChildRelations(_Out_writes_bytes_(ChildRelat
+     {
+         pChildRelations[ChildIndex].ChildDeviceType = TypeVideoOutput;
+         pChildRelations[ChildIndex].ChildCapabilities.HpdAwareness = HpdAwarenessInterruptible;
+-        pChildRelations[ChildIndex].ChildCapabilities.Type.VideoOutput.InterfaceTechnology = m_CurrentModes[0].Flags.IsInternal ? D3DKMDT_VOT_INTERNAL : D3DKMDT_VOT_OTHER;
++        //
++        // This is a phone: the one and only output is the internal AMOLED panel.
++        // Reporting D3DKMDT_VOT_OTHER made Windows treat it as an external monitor,
++        // which means no brightness slider and no calls into SetBrightness at all.
++        //
++        pChildRelations[ChildIndex].ChildCapabilities.Type.VideoOutput.InterfaceTechnology = D3DKMDT_VOT_INTERNAL;
+         pChildRelations[ChildIndex].ChildCapabilities.Type.VideoOutput.MonitorOrientationAwareness = D3DKMDT_MOA_NONE;
+         pChildRelations[ChildIndex].ChildCapabilities.Type.VideoOutput.SupportsSdtvModes = FALSE;
+         // TODO: Replace 0 with the actual ACPI ID of the child device, if available
+@@ -277,9 +304,12 @@ NTSTATUS BASIC_DISPLAY_DRIVER::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERI
+     {
+         case DXGKQAITYPE_DRIVERCAPS:
+         {
+-            if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_DRIVERCAPS))
++            const UINT MinCapsSize = FIELD_OFFSET(DXGK_DRIVERCAPS, SupportSurpriseRemovalInHibernation) + sizeof(BOOLEAN);
++            OdinTrack(L"QAI_CapsOut", pQueryAdapterInfo->OutputDataSize);
++            OdinTrack(L"QAI_CapsMin", MinCapsSize);
++            if (pQueryAdapterInfo->OutputDataSize < MinCapsSize)
+             {
+-                BDD_LOG_ERROR2("pQueryAdapterInfo->OutputDataSize (0x%I64x) is smaller than sizeof(DXGK_DRIVERCAPS) (0x%I64x)", pQueryAdapterInfo->OutputDataSize, sizeof(DXGK_DRIVERCAPS));
++                BDD_LOG_ERROR2("pQueryAdapterInfo->OutputDataSize (0x%I64x) is smaller than MinCapsSize (0x%I64x)", pQueryAdapterInfo->OutputDataSize, MinCapsSize);
+                 return STATUS_BUFFER_TOO_SMALL;
+             }
+ 
+@@ -288,7 +318,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERI
+             // Nearly all fields must be initialized to zero, so zero out to start and then change those that are non-zero.
+             // Fields are zero since BDD is Display-Only and therefore does not support any of the render related fields.
+             // It also doesn't support hardware interrupts, gamma ramps, etc.
+-            RtlZeroMemory(pDriverCaps, sizeof(DXGK_DRIVERCAPS));
++            RtlZeroMemory(pDriverCaps, pQueryAdapterInfo->OutputDataSize);
+ 
+             pDriverCaps->WDDMVersion = DXGKDDI_WDDMv1_2;
+             pDriverCaps->HighestAcceptableAddress.QuadPart = -1;
+@@ -296,6 +326,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERI
+             pDriverCaps->SupportNonVGA = TRUE;
+             pDriverCaps->SupportSmoothRotation = TRUE;
+ 
++            OdinMark("QAI_CapsOK");
+             return STATUS_SUCCESS;
+         }
+ 
+@@ -541,6 +572,32 @@ NTSTATUS BASIC_DISPLAY_DRIVER::QueryVidPnHWCapability(_Inout_ DXGKARG_QUERYVIDPN
+     return STATUS_SUCCESS;
+ }
+ 
++//
++// Synthetic EDID 1.4 base block for the odin (Xiaomi MIX 4) AMOLED panel.
++// 1080x2400 @ 60 Hz, 60.5 x 152.4 mm active area, RGB, 8 bits per colour.
++// Generated by tools/gen_edid.py -- keep the two in sync.
++//
++// This is not cosmetic. Without a valid EDID the display stack hands Windows a
++// "Generic Non-PnP Monitor" (see HKLM\SYSTEM\CurrentControlSet\Enum\DISPLAY),
++// monitor.sys therefore never publishes WmiMonitorBrightness /
++// WmiMonitorBrightnessMethods, and both the Settings and the Quick Settings
++// brightness sliders stay hidden no matter what the driver reports.
++//
++static const UCHAR g_OdinEdidBlock[EDID_V1_BLOCK_SIZE] =
++{
++    0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x61, 0xA4, 0x00, 0x03,
++    0x01, 0x00, 0x00, 0x00, 0x03, 0x22, 0x01, 0x04, 0x82, 0x07, 0x0F, 0x78,
++    0x0A, 0xEE, 0x91, 0xA3, 0x54, 0x4C, 0x99, 0x26, 0x0F, 0x50, 0x54, 0x00,
++    0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
++    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x5D, 0x43, 0x38, 0x48, 0x40, 0x60,
++    0x5F, 0x90, 0x28, 0x14, 0x86, 0x00, 0x44, 0x98, 0x00, 0x00, 0x00, 0x1E,
++    0x00, 0x00, 0x00, 0xFD, 0x00, 0x28, 0x5A, 0x28, 0x4B, 0x06, 0xD6, 0x01,
++    0x0A, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xFC, 0x00, 0x4F,
++    0x44, 0x49, 0x4E, 0x20, 0x41, 0x4D, 0x4F, 0x4C, 0x45, 0x44, 0x0A, 0x20,
++    0x00, 0x00, 0x00, 0xFF, 0x00, 0x4F, 0x44, 0x49, 0x4E, 0x30, 0x30, 0x30,
++    0x30, 0x30, 0x30, 0x30, 0x31, 0x0A, 0x00, 0xBB,
++};
++
+ NTSTATUS BASIC_DISPLAY_DRIVER::GetEdid(D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId)
+ {
+     PAGED_CODE();
+@@ -550,8 +607,20 @@ NTSTATUS BASIC_DISPLAY_DRIVER::GetEdid(D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId)
+     NTSTATUS Status = STATUS_SUCCESS;
+     RtlZeroMemory(m_EDIDs[TargetId], sizeof(m_EDIDs[TargetId]));
+ 
++    //
++    // The DSI panel has no DDC channel, so there is nothing to read on the wire.
++    // Publish the static block instead; Windows then instantiates a real monitor
++    // device ("XMD0003") on top of the display-only adapter.
++    //
++    RtlCopyMemory(m_EDIDs[TargetId], g_OdinEdidBlock, EDID_V1_BLOCK_SIZE);
++
++    m_Flags.EDID_Attempted     = TRUE;
++    m_Flags.EDID_Retrieved     = TRUE;
++    m_Flags.EDID_ValidHeader   = IsEdidHeaderValid(m_EDIDs[TargetId]);
++    m_Flags.EDID_ValidChecksum = IsEdidChecksumValid(m_EDIDs[TargetId]);
+ 
+-    m_Flags.EDID_Attempted = TRUE;
++    OdinTrack(L"EDID_Hdr", m_Flags.EDID_ValidHeader ? 1 : 0);
++    OdinTrack(L"EDID_Chk", m_Flags.EDID_ValidChecksum ? 1 : 0);
+ 
+     return Status;
+ }
+diff --git a/video/KMDOD/bdd_ddi.cxx b/video/KMDOD/bdd_ddi.cxx
+index f5f51cf..fe89890 100644
+--- a/video/KMDOD/bdd_ddi.cxx
++++ b/video/KMDOD/bdd_ddi.cxx
+@@ -9,6 +9,17 @@
+ 
+ #include "BDD.hxx"
+ 
++extern VOID OdinTrack(_In_z_ const WCHAR* Name, _In_ ULONG Value);
++extern VOID OdinMark(_In_z_ const char* Tag);
++extern NTSTATUS OdinQueryBrightnessInterface(_In_ VOID* pDeviceContext, _Inout_ PQUERY_INTERFACE QueryInterface);
++extern VOID OdinBacklightTestOnce(VOID);
++extern VOID OdinBacklightLoadConfig(VOID);
++
++NTSTATUS
++APIENTRY
++BddDdiQueryInterface(
++    _In_    VOID*            pDeviceContext,
++    _Inout_ PQUERY_INTERFACE QueryInterface);
+ 
+ #pragma code_seg(push)
+ #pragma code_seg("INIT")
+@@ -26,11 +37,12 @@ DriverEntry(
+ {
+     PAGED_CODE();
+ 
++    OdinTrack(L"S0_Entry", 1);
+ 
+     // Initialize DDI function pointers and dxgkrnl
+     KMDDOD_INITIALIZATION_DATA InitialData = {0};
+ 
+-    InitialData.Version = DXGKDDI_INTERFACE_VERSION;
++    InitialData.Version = DXGKDDI_INTERFACE_VERSION_WIN8;
+ 
+     InitialData.DxgkDdiAddDevice                    = BddDdiAddDevice;
+     InitialData.DxgkDdiStartDevice                  = BddDdiStartDevice;
+@@ -45,6 +57,7 @@ DriverEntry(
+     InitialData.DxgkDdiQueryDeviceDescriptor        = BddDdiQueryDeviceDescriptor;
+     InitialData.DxgkDdiSetPowerState                = BddDdiSetPowerState;
+     InitialData.DxgkDdiUnload                       = BddDdiUnload;
++    InitialData.DxgkDdiQueryInterface               = BddDdiQueryInterface;
+     InitialData.DxgkDdiQueryAdapterInfo             = BddDdiQueryAdapterInfo;
+     InitialData.DxgkDdiSetPointerPosition           = BddDdiSetPointerPosition;
+     InitialData.DxgkDdiSetPointerShape              = BddDdiSetPointerShape;
+@@ -62,6 +75,7 @@ DriverEntry(
+     InitialData.DxgkDdiSystemDisplayWrite           = BddDdiSystemDisplayWrite;
+ 
+     NTSTATUS Status = DxgkInitializeDisplayOnlyDriver(pDriverObject, pRegistryPath, &InitialData);
++    OdinTrack(L"S1_DxgkInit", (ULONG)Status);
+     if (!NT_SUCCESS(Status))
+     {
+         BDD_LOG_ERROR1("DxgkInitializeDisplayOnlyDriver failed with Status: 0x%I64x", Status);
+@@ -87,6 +101,75 @@ BddDdiUnload(VOID)
+     PAGED_CODE();
+ }
+ 
++//
++// Vendor-driver load lab.
++//
++// Goal: answer "can qcdxkm8350.sys load on this machine at all?" without
++// changing the device binding. Gated by a one-shot registry switch
++// (QCDX\Parameters\VendorLoad) so a normal boot never touches it, and done
++// here (not at DriverEntry) so the deadman switch is already armed.
++//
++static VOID
++OdinTryVendorLoad(VOID)
++{
++    UNICODE_STRING KeyName;
++    OBJECT_ATTRIBUTES Attr;
++    HANDLE hKey = NULL;
++    UNICODE_STRING ValName;
++    ULONG flag = 0;
++
++    RtlInitUnicodeString(&KeyName,
++        L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\QCDX\\Parameters");
++    InitializeObjectAttributes(&Attr,
++                               &KeyName,
++                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
++                               NULL,
++                               NULL);
++
++    if (!NT_SUCCESS(ZwOpenKey(&hKey, KEY_READ | KEY_SET_VALUE, &Attr)))
++    {
++        OdinTrack(L"V_NoKey", 1);
++        return;
++    }
++
++    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
++    ULONG len = 0;
++    RtlZeroMemory(buf, sizeof(buf));
++    RtlInitUnicodeString(&ValName, L"VendorLoad");
++    if (NT_SUCCESS(ZwQueryValueKey(hKey, &ValName, KeyValuePartialInformation,
++                                   buf, sizeof(buf), &len)))
++    {
++        KEY_VALUE_PARTIAL_INFORMATION* info = (KEY_VALUE_PARTIAL_INFORMATION*)buf;
++        if (info->Type == REG_DWORD && info->DataLength >= sizeof(ULONG))
++        {
++            flag = *(ULONG*)info->Data;
++        }
++    }
++    OdinTrack(L"V_Cfg", flag);
++
++    if (flag == 0)
++    {
++        ZwClose(hKey);
++        return;
++    }
++
++    /* one-shot: clear it before loading, so a reset cannot retry forever */
++    {
++        ULONG zero = 0;
++        ZwSetValueKey(hKey, &ValName, 0, REG_DWORD, &zero, sizeof(zero));
++        ZwFlushKey(hKey);
++    }
++    ZwClose(hKey);
++
++    UNICODE_STRING SvcPath;
++    RtlInitUnicodeString(&SvcPath,
++        L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\QCDXTEST");
++
++    NTSTATUS st = ZwLoadDriver(&SvcPath);
++    OdinTrack(L"V_Load", (ULONG)st);
++    OdinTrack(L"V_Done", 1);
++}
++
+ NTSTATUS
+ BddDdiAddDevice(
+     _In_ DEVICE_OBJECT* pPhysicalDeviceObject,
+@@ -94,6 +177,16 @@ BddDdiAddDevice(
+ {
+     PAGED_CODE();
+ 
++    OdinMark("DdiAdd");
++
++    //
++    // Load the switches here, not in StartDevice: dxgkrnl issues
++    // DxgkDdiQueryInterface for the brightness GUID *before* StartDevice runs,
++    // and with the config still unread the driver used to answer "not
++    // supported" a handful of times at every boot.
++    //
++    OdinBacklightLoadConfig();
++
+     if ((pPhysicalDeviceObject == NULL) ||
+         (ppDeviceContext == NULL))
+     {
+@@ -111,6 +204,9 @@ BddDdiAddDevice(
+     }
+ 
+     *ppDeviceContext = pBDD;
++    OdinMark("DdiAddOK");
++
++    OdinTryVendorLoad();
+ 
+     return STATUS_SUCCESS;
+ }
+@@ -120,6 +216,7 @@ BddDdiRemoveDevice(
+     _In_  VOID* pDeviceContext)
+ {
+     PAGED_CODE();
++    OdinMark("DdiRemove");
+ 
+     BASIC_DISPLAY_DRIVER* pBDD = reinterpret_cast<BASIC_DISPLAY_DRIVER*>(pDeviceContext);
+ 
+@@ -132,6 +229,16 @@ BddDdiRemoveDevice(
+     return STATUS_SUCCESS;
+ }
+ 
++NTSTATUS
++APIENTRY
++BddDdiQueryInterface(
++    _In_    VOID*            pDeviceContext,
++    _Inout_ PQUERY_INTERFACE QueryInterface)
++{
++    PAGED_CODE();
++    return OdinQueryBrightnessInterface(pDeviceContext, QueryInterface);
++}
++
+ NTSTATUS
+ BddDdiStartDevice(
+     _In_  VOID*              pDeviceContext,
+@@ -144,6 +251,7 @@ BddDdiStartDevice(
+     BDD_ASSERT_CHK(pDeviceContext != NULL);
+ 
+     BASIC_DISPLAY_DRIVER* pBDD = reinterpret_cast<BASIC_DISPLAY_DRIVER*>(pDeviceContext);
++    OdinMark("DdiStart");
+     return pBDD->StartDevice(pDxgkStartInfo, pDxgkInterface, pNumberOfViews, pNumberOfChildren);
+ }
+ 
+@@ -317,6 +425,14 @@ BddDdiPresentDisplayOnly(
+         BDD_LOG_ASSERTION1("BDD (0x%I64x) is being called when not active!", pBDD);
+         return STATUS_UNSUCCESSFUL;
+     }
++    {
++        static volatile LONG s_PresentSeen = 0;
++        if (InterlockedExchange(&s_PresentSeen, 1) == 0)
++        {
++            OdinMark("PresentFirst");
++            OdinBacklightTestOnce();
++        }
++    }
+     return pBDD->PresentDisplayOnly(pPresentDisplayOnly);
+ }
+ 
+diff --git a/video/KMDOD/bdd_dmm.cxx b/video/KMDOD/bdd_dmm.cxx
+index 95c5953..12b7090 100644
+--- a/video/KMDOD/bdd_dmm.cxx
++++ b/video/KMDOD/bdd_dmm.cxx
+@@ -839,7 +839,7 @@ struct SampleSourceMode
+ };
+ 
+ // The driver will advertise all modes that fit within the actual required mode (see AddSingleSourceMode below)
+-const static SampleSourceMode C_SampleSourceMode[] = {{800,600},{1024,768},{1152,864},{1280,800},{1280,1024},{1400,1050},{1600,1200},{1680,1050},{1920,1200}};
++const static SampleSourceMode C_SampleSourceMode[] = {{800,600},{1024,768},{1152,864},{1280,800},{1280,1024},{1400,1050},{1600,1200},{1680,1050},{1920,1200},{2400,1080}};
+ const static UINT C_SampleSourceModeMax = sizeof(C_SampleSourceMode)/sizeof(C_SampleSourceMode[0]);
+ 
+ NTSTATUS BASIC_DISPLAY_DRIVER::AddSingleSourceMode(_In_ CONST DXGK_VIDPNSOURCEMODESET_INTERFACE* pVidPnSourceModeSetInterface,

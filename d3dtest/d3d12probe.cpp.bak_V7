@@ -1,0 +1,480 @@
+// d3d12probe - minimal headless D3D12 validation over vkd3d-proton + Turnip.
+// T1: DXGI adapter enumeration -> D3D12CreateDevice(FL11_0) -> command queue/allocator/list
+//     -> committed UPLOAD/DEFAULT/READBACK buffers (4096 B) -> CopyBufferRegion + barrier
+//     -> ExecuteCommandLists -> fence signal + SetEventOnCompletion wait (15 s)
+//     -> Map readback and verify 1024 u32 pattern.
+#include <windows.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
+#include <d3dcompiler.h>
+#include <stdio.h>
+#include <string.h>
+
+static int g_pass = 0, g_fail = 0;
+
+static void print_addr(void *a)
+{
+    HMODULE m = nullptr;
+    char name[MAX_PATH] = "?";
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)a, &m)) {
+        GetModuleFileNameA(m, name, sizeof(name));
+    }
+    const char *base = strrchr(name, '\\');
+    printf("  %s+0x%llx\n", base ? base + 1 : name, (unsigned long long)((char *)a - (char *)m));
+}
+
+static LONG WINAPI crash_handler(EXCEPTION_POINTERS *ep)
+{
+    printf("EXCEPTION %08lx at", (unsigned long)ep->ExceptionRecord->ExceptionCode);
+    print_addr(ep->ExceptionRecord->ExceptionAddress);
+    if (ep->ExceptionRecord->NumberParameters >= 2) {
+        printf("  access %llu addr %llx\n", (unsigned long long)ep->ExceptionRecord->ExceptionInformation[0],
+               (unsigned long long)ep->ExceptionRecord->ExceptionInformation[1]);
+    }
+    CONTEXT c = *ep->ContextRecord;
+    for (int i = 0; i < 48 && c.Pc; i++) {
+        print_addr((void *)c.Pc);
+        DWORD64 image = 0;
+        PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(c.Pc, &image, nullptr);
+        if (!f) {
+            c.Pc = c.Lr;
+            c.Lr = 0;
+            continue;
+        }
+        void *handler_data;
+        DWORD64 frame;
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, c.Pc, f, &c, &handler_data, &frame, nullptr);
+    }
+    fflush(stdout);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void result(const char *name, bool ok)
+{
+    printf("-- %s -> %s\n", name, ok ? "PASS" : "FAIL");
+    if (ok) g_pass++; else g_fail++;
+    fflush(stdout);
+}
+
+static D3D12_HEAP_PROPERTIES heap_props(D3D12_HEAP_TYPE type)
+{
+    D3D12_HEAP_PROPERTIES p = {};
+    p.Type = type;
+    return p;
+}
+
+static D3D12_RESOURCE_DESC buf_desc(UINT64 size)
+{
+    D3D12_RESOURCE_DESC d = {};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    d.Alignment = 0;
+    d.Width = size;
+    d.Height = 1;
+    d.DepthOrArraySize = 1;
+    d.MipLevels = 1;
+    d.Format = DXGI_FORMAT_UNKNOWN;
+    d.SampleDesc.Count = 1;
+    d.SampleDesc.Quality = 0;
+    d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    d.Flags = D3D12_RESOURCE_FLAG_NONE;
+    return d;
+}
+
+static bool test_compute(ID3D12Device *device, ID3D12CommandQueue *queue,
+                         ID3D12CommandAllocator *alloc, ID3D12GraphicsCommandList *list,
+                         ID3D12Fence *fence, HANDLE ev)
+{
+    static const char *hlsl =
+        "RWStructuredBuffer<uint> dst : register(u0);\n"
+        "[numthreads(16,1,1)]\n"
+        "void main(uint3 dtid : SV_DispatchThreadID)\n"
+        "{\n"
+        "    dst[dtid.x] = (dtid.x * 2654435761u) ^ 0x12345678u;\n"
+        "}\n";
+    ID3DBlob *cs = nullptr, *err = nullptr, *sig = nullptr;
+    ID3D12RootSignature *rootsig = nullptr;
+    ID3D12DescriptorHeap *heap = nullptr;
+    ID3D12PipelineState *pso = nullptr;
+    ID3D12Resource *uav = nullptr, *rb = nullptr;
+    bool ok = false;
+    int mismatches = -1;
+    DWORD wait_res = WAIT_FAILED;
+    ULONGLONG t0 = 0;
+
+    HRESULT hr = D3DCompile(hlsl, strlen(hlsl), "t2_cs.hlsl", nullptr, nullptr, "main", "cs_5_0",
+                            D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs, &err);
+    printf("T2 D3DCompile hr=%08lx cs=%p size=%llu\n", (unsigned long)hr, (void *)cs,
+           cs ? (unsigned long long)cs->GetBufferSize() : 0ULL);
+    if (err) {
+        printf("  D3DCompile msg: %.*s\n", (int)err->GetBufferSize(), (const char *)err->GetBufferPointer());
+        err->Release();
+        err = nullptr;
+    }
+    if (FAILED(hr) || !cs) goto done;
+
+    {
+        D3D12_DESCRIPTOR_RANGE range = {};
+        range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        range.NumDescriptors = 1;
+        range.BaseShaderRegister = 0;
+        range.RegisterSpace = 0;
+        range.OffsetInDescriptorsFromTableStart = 0;
+        D3D12_ROOT_PARAMETER param = {};
+        param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        param.DescriptorTable.NumDescriptorRanges = 1;
+        param.DescriptorTable.pDescriptorRanges = &range;
+        param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_ROOT_SIGNATURE_DESC rsdesc = {};
+        rsdesc.NumParameters = 1;
+        rsdesc.pParameters = &param;
+        rsdesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+        hr = D3D12SerializeRootSignature(&rsdesc, D3D_ROOT_SIGNATURE_VERSION_1_0, &sig, &err);
+        printf("T2 D3D12SerializeRootSignature hr=%08lx sig=%p size=%llu\n", (unsigned long)hr, (void *)sig,
+               sig ? (unsigned long long)sig->GetBufferSize() : 0ULL);
+        if (err) {
+            printf("  serialize msg: %.*s\n", (int)err->GetBufferSize(), (const char *)err->GetBufferPointer());
+            err->Release();
+            err = nullptr;
+        }
+        if (FAILED(hr) || !sig) goto done;
+        hr = device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&rootsig));
+        printf("T2 CreateRootSignature hr=%08lx rs=%p\n", (unsigned long)hr, (void *)rootsig);
+        if (FAILED(hr) || !rootsig) goto done;
+    }
+
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        hd.NumDescriptors = 1;
+        hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        hr = device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap));
+        printf("T2 CreateDescriptorHeap hr=%08lx heap=%p\n", (unsigned long)hr, (void *)heap);
+        if (FAILED(hr) || !heap) goto done;
+    }
+
+    {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC cd = {};
+        cd.pRootSignature = rootsig;
+        cd.CS.pShaderBytecode = cs->GetBufferPointer();
+        cd.CS.BytecodeLength = cs->GetBufferSize();
+        hr = device->CreateComputePipelineState(&cd, IID_PPV_ARGS(&pso));
+        printf("T2 CreateComputePipelineState hr=%08lx pso=%p\n", (unsigned long)hr, (void *)pso);
+        if (FAILED(hr) || !pso) goto done;
+    }
+
+    {
+        D3D12_HEAP_PROPERTIES hp = heap_props(D3D12_HEAP_TYPE_DEFAULT);
+        D3D12_RESOURCE_DESC rd = buf_desc(4096);
+        rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        hr = device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&uav));
+        printf("T2 CreateCommittedResource(uav) hr=%08lx res=%p\n", (unsigned long)hr, (void *)uav);
+        if (FAILED(hr) || !uav) goto done;
+
+        hp = heap_props(D3D12_HEAP_TYPE_READBACK);
+        rd = buf_desc(4096);
+        rd.Flags = D3D12_RESOURCE_FLAG_NONE;
+        hr = device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb));
+        printf("T2 CreateCommittedResource(readback) hr=%08lx res=%p\n", (unsigned long)hr, (void *)rb);
+        if (FAILED(hr) || !rb) goto done;
+
+        D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
+        ud.Format = DXGI_FORMAT_UNKNOWN;
+        ud.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        ud.Buffer.FirstElement = 0;
+        ud.Buffer.NumElements = 1024;
+        ud.Buffer.StructureByteStride = 4;
+        ud.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
+        device->CreateUnorderedAccessView(uav, nullptr, &ud, heap->GetCPUDescriptorHandleForHeapStart());
+        printf("T2 CreateUnorderedAccessView ok\n");
+    }
+
+    hr = alloc->Reset();
+    printf("T2 alloc->Reset hr=%08lx\n", (unsigned long)hr);
+    if (FAILED(hr)) goto done;
+    hr = list->Reset(alloc, pso);
+    printf("T2 list->Reset hr=%08lx\n", (unsigned long)hr);
+    if (FAILED(hr)) goto done;
+    list->SetComputeRootSignature(rootsig);
+    {
+        ID3D12DescriptorHeap *heaps[] = { heap };
+        list->SetDescriptorHeaps(1, heaps);
+    }
+    list->SetComputeRootDescriptorTable(0, heap->GetGPUDescriptorHandleForHeapStart());
+    list->Dispatch(64, 1, 1);
+    printf("T2 Dispatch(64,1,1) ok\n");
+    {
+        D3D12_RESOURCE_BARRIER b = {};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = uav;
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        list->ResourceBarrier(1, &b);
+        printf("T2 ResourceBarrier(UAV->COPY_SOURCE) ok\n");
+    }
+    list->CopyBufferRegion(rb, 0, uav, 0, 4096);
+    printf("T2 CopyBufferRegion(uav->readback) ok\n");
+    hr = list->Close();
+    printf("T2 list->Close hr=%08lx\n", (unsigned long)hr);
+    if (FAILED(hr)) goto done;
+
+    t0 = GetTickCount64();
+    queue->ExecuteCommandLists(1, (ID3D12CommandList *const *)&list);
+    printf("T2 ExecuteCommandLists ok\n");
+    hr = queue->Signal(fence, 2);
+    printf("T2 queue->Signal hr=%08lx\n", (unsigned long)hr);
+    if (FAILED(hr)) goto done;
+    hr = fence->SetEventOnCompletion(2, ev);
+    printf("T2 SetEventOnCompletion hr=%08lx\n", (unsigned long)hr);
+    if (FAILED(hr)) goto done;
+    wait_res = WaitForSingleObject(ev, 15000);
+    printf("T2 WaitForSingleObject res=%lu elapsed_ms=%llu completed=%llu\n",
+           (unsigned long)wait_res, (unsigned long long)(GetTickCount64() - t0),
+           (unsigned long long)fence->GetCompletedValue());
+    if (wait_res != WAIT_OBJECT_0) goto done;
+
+    {
+        void *p = nullptr;
+        D3D12_RANGE rr = {0, 4096};
+        hr = rb->Map(0, &rr, &p);
+        printf("T2 readback->Map hr=%08lx ptr=%p\n", (unsigned long)hr, p);
+        if (FAILED(hr) || !p) goto done;
+        UINT32 *u = (UINT32 *)p;
+        mismatches = 0;
+        for (UINT32 i = 0; i < 1024; i++) {
+            UINT32 want = (i * 2654435761u) ^ 0x12345678u;
+            if (u[i] != want) {
+                if (mismatches < 8)
+                    printf("  T2 mismatch[%u] got=%08x want=%08x\n", i, u[i], want);
+                mismatches++;
+            }
+            if (i < 4) printf("  T2 sample[%u]=%08x\n", i, u[i]);
+        }
+        printf("T2 mismatches=%d/1024\n", mismatches);
+        rb->Unmap(0, nullptr);
+    }
+    ok = (mismatches == 0);
+
+done:
+    if (rb) rb->Release();
+    if (uav) uav->Release();
+    if (pso) pso->Release();
+    if (heap) heap->Release();
+    if (rootsig) rootsig->Release();
+    if (sig) sig->Release();
+    if (cs) cs->Release();
+    if (err) err->Release();
+    result("T2", ok);
+    return ok;
+}
+
+int main()
+{
+    SetUnhandledExceptionFilter(crash_handler);
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    printf("d3d12probe start\n");
+
+    HRESULT hr;
+    IDXGIFactory4 *factory = nullptr;
+    hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+    printf("CreateDXGIFactory1 hr=%08lx factory=%p\n", (unsigned long)hr, (void *)factory);
+    if (FAILED(hr) || !factory) { result("T1", false); return 1; }
+
+    IDXGIAdapter1 *adapters[8] = {};
+    IDXGIAdapter1 *chosen = nullptr;
+    for (UINT i = 0; i < 8; i++) {
+        IDXGIAdapter1 *a = nullptr;
+        hr = factory->EnumAdapters1(i, &a);
+        if (hr == DXGI_ERROR_NOT_FOUND) { printf("EnumAdapters1[%u] NOT_FOUND\n", i); break; }
+        printf("EnumAdapters1[%u] hr=%08lx adapter=%p\n", i, (unsigned long)hr, (void *)a);
+        if (FAILED(hr) || !a) break;
+        adapters[i] = a;
+        DXGI_ADAPTER_DESC1 desc = {};
+        hr = a->GetDesc1(&desc);
+        printf("  desc hr=%08lx name=%ls vendor=%04x device=%04x flags=%08x vram=%llu sys=%llu shared=%llu luid=%08lx:%08lx\n",
+               (unsigned long)hr, desc.Description, desc.VendorId, desc.DeviceId, desc.Flags,
+               (unsigned long long)desc.DedicatedVideoMemory, (unsigned long long)desc.DedicatedSystemMemory,
+               (unsigned long long)desc.SharedSystemMemory, (unsigned long)desc.AdapterLuid.HighPart,
+               (unsigned long)desc.AdapterLuid.LowPart);
+        if (!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && !chosen)
+            chosen = a;
+    }
+
+    ID3D12Device *device = nullptr;
+    hr = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device));
+    printf("D3D12CreateDevice(NULL, FL11_0) hr=%08lx device=%p\n", (unsigned long)hr, (void *)device);
+    if (FAILED(hr) && chosen) {
+        hr = D3D12CreateDevice((IUnknown *)chosen, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device));
+        printf("D3D12CreateDevice(chosen, FL11_0) hr=%08lx device=%p\n", (unsigned long)hr, (void *)device);
+    }
+    if (FAILED(hr) && adapters[0]) {
+        hr = D3D12CreateDevice((IUnknown *)adapters[0], D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device));
+        printf("D3D12CreateDevice(adapter0, FL11_0) hr=%08lx device=%p\n", (unsigned long)hr, (void *)device);
+    }
+    if (FAILED(hr) || !device) {
+        for (int i = 0; i < 8; i++) if (adapters[i]) adapters[i]->Release();
+        factory->Release();
+        result("T1", false);
+        printf("RESULT: FAIL pass=%d fail=%d\n", g_pass, g_fail);
+        fflush(stdout);
+        TerminateProcess(GetCurrentProcess(), 1);
+        return 1;
+    }
+
+    D3D12_FEATURE_DATA_D3D12_OPTIONS opts = {};
+    hr = device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &opts, sizeof(opts));
+    printf("CheckFeatureSupport(OPTIONS) hr=%08lx bindingTier=%d resourceHeapTier=%d\n",
+           (unsigned long)hr, (int)opts.ResourceBindingTier, (int)opts.ResourceHeapTier);
+    printf("GetNodeCount=%u\n", device->GetNodeCount());
+
+    ID3D12CommandQueue *queue = nullptr;
+    ID3D12CommandAllocator *alloc = nullptr;
+    ID3D12GraphicsCommandList *list = nullptr;
+    ID3D12Fence *fence = nullptr;
+    ID3D12Resource *upload = nullptr, *def = nullptr, *readback = nullptr;
+    HANDLE ev = nullptr;
+    int mismatches = -1;
+    DWORD wait_res = WAIT_FAILED;
+    ULONGLONG t0 = 0;
+    bool t2_ok = false;
+
+    D3D12_COMMAND_QUEUE_DESC qd = {};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+    qd.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
+    hr = device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue));
+    printf("CreateCommandQueue hr=%08lx queue=%p\n", (unsigned long)hr, (void *)queue);
+    if (FAILED(hr) || !queue) goto done;
+
+    hr = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc));
+    printf("CreateCommandAllocator hr=%08lx alloc=%p\n", (unsigned long)hr, (void *)alloc);
+    if (FAILED(hr) || !alloc) goto done;
+
+    hr = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, IID_PPV_ARGS(&list));
+    printf("CreateCommandList hr=%08lx list=%p\n", (unsigned long)hr, (void *)list);
+    if (FAILED(hr) || !list) goto done;
+    /* CreateCommandList returns the list in the recording state; close it before Reset. */
+    hr = list->Close();
+    printf("initial list->Close hr=%08lx\n", (unsigned long)hr);
+    if (FAILED(hr)) goto done;
+
+    {
+        D3D12_HEAP_PROPERTIES hp = heap_props(D3D12_HEAP_TYPE_UPLOAD);
+        D3D12_RESOURCE_DESC rd = buf_desc(4096);
+        hr = device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload));
+        printf("CreateCommittedResource(upload) hr=%08lx res=%p\n", (unsigned long)hr, (void *)upload);
+        if (FAILED(hr) || !upload) goto done;
+
+        hp = heap_props(D3D12_HEAP_TYPE_DEFAULT);
+        hr = device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&def));
+        printf("CreateCommittedResource(default) hr=%08lx res=%p\n", (unsigned long)hr, (void *)def);
+        if (FAILED(hr) || !def) goto done;
+
+        hp = heap_props(D3D12_HEAP_TYPE_READBACK);
+        hr = device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback));
+        printf("CreateCommittedResource(readback) hr=%08lx res=%p\n", (unsigned long)hr, (void *)readback);
+        if (FAILED(hr) || !readback) goto done;
+    }
+
+    void *p = nullptr;
+    D3D12_RANGE wr = {0, 4096}, rr = {0, 4096};
+    hr = upload->Map(0, &wr, &p);
+    printf("upload->Map hr=%08lx ptr=%p\n", (unsigned long)hr, p);
+    if (FAILED(hr) || !p) goto done;
+    {
+        UINT32 *u = (UINT32 *)p;
+        for (UINT32 i = 0; i < 1024; i++) u[i] = (i * 2654435761u) ^ (0xA5A50000u + i);
+    }
+    upload->Unmap(0, nullptr);
+
+    hr = list->Reset(alloc, nullptr);
+    printf("list->Reset hr=%08lx\n", (unsigned long)hr);
+    if (FAILED(hr)) goto done;
+    list->CopyBufferRegion(def, 0, upload, 0, 4096);
+    printf("CopyBufferRegion(upload->default) ok\n");
+    {
+        D3D12_RESOURCE_BARRIER b = {};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = def;
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        list->ResourceBarrier(1, &b);
+        printf("ResourceBarrier(default COPY_DEST->COPY_SOURCE) ok\n");
+    }
+    list->CopyBufferRegion(readback, 0, def, 0, 4096);
+    printf("CopyBufferRegion(default->readback) ok\n");
+    hr = list->Close();
+    printf("list->Close hr=%08lx\n", (unsigned long)hr);
+    if (FAILED(hr)) goto done;
+
+    t0 = GetTickCount64();
+    queue->ExecuteCommandLists(1, (ID3D12CommandList *const *)&list);
+    printf("ExecuteCommandLists ok\n");
+
+    hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
+    printf("CreateFence hr=%08lx fence=%p\n", (unsigned long)hr, (void *)fence);
+    if (FAILED(hr) || !fence) goto done;
+    ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!ev) { printf("CreateEventW failed err=%lu\n", (unsigned long)GetLastError()); goto done; }
+    hr = queue->Signal(fence, 1);
+    printf("queue->Signal hr=%08lx\n", (unsigned long)hr);
+    if (FAILED(hr)) goto done;
+    hr = fence->SetEventOnCompletion(1, ev);
+    printf("SetEventOnCompletion hr=%08lx\n", (unsigned long)hr);
+    if (FAILED(hr)) goto done;
+    wait_res = WaitForSingleObject(ev, 15000);
+    printf("WaitForSingleObject res=%lu elapsed_ms=%llu completed=%llu\n",
+           (unsigned long)wait_res, (unsigned long long)(GetTickCount64() - t0),
+           (unsigned long long)fence->GetCompletedValue());
+    if (wait_res != WAIT_OBJECT_0) goto done;
+
+    hr = readback->Map(0, &rr, &p);
+    printf("readback->Map hr=%08lx ptr=%p\n", (unsigned long)hr, p);
+    if (FAILED(hr) || !p) goto done;
+    {
+        UINT32 *u = (UINT32 *)p;
+        mismatches = 0;
+        for (UINT32 i = 0; i < 1024; i++) {
+            UINT32 want = (i * 2654435761u) ^ (0xA5A50000u + i);
+            if (u[i] != want) {
+                if (mismatches < 8)
+                    printf("  mismatch[%u] got=%08x want=%08x\n", i, u[i], want);
+                mismatches++;
+            }
+            if (i < 4) printf("  sample[%u]=%08x\n", i, u[i]);
+        }
+        printf("mismatches=%d/1024\n", mismatches);
+    }
+    readback->Unmap(0, nullptr);
+
+    t2_ok = test_compute(device, queue, alloc, list, fence, ev);
+
+done:
+    if (ev) CloseHandle(ev);
+    if (readback) readback->Release();
+    if (def) def->Release();
+    if (upload) upload->Release();
+    if (list) list->Release();
+    if (alloc) alloc->Release();
+    if (fence) fence->Release();
+    if (queue) queue->Release();
+    if (device) device->Release();
+    for (int i = 0; i < 8; i++) if (adapters[i]) adapters[i]->Release();
+    factory->Release();
+
+    bool ok = wait_res == WAIT_OBJECT_0 && mismatches == 0;
+    result("T1", ok);
+    (void)t2_ok;
+    printf("RESULT: %s pass=%d fail=%d\n", g_fail == 0 ? "PASS" : "FAIL", g_pass, g_fail);
+    fflush(stdout);
+    /* Turnip/ICD process-exit teardown can hang while a VkDevice is live; avoid DLL detach. */
+    TerminateProcess(GetCurrentProcess(), g_fail == 0 ? 0 : 1);
+    return g_fail == 0 ? 0 : 1;
+}

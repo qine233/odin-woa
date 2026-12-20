@@ -1,0 +1,23 @@
+#!/bin/bash
+# lld-link wrapper: meson invokes the linker directly (c_ld = 'lld-link', bare name from
+# PATH), so this is the only place where we can append libraries that meson's cached cross
+# file does not know about (hand-built aarch64 zlib for freedreno rd_output) and fix link
+# order: Mesa's libmesa_util_c11.a MUST be searched before the MSVC CRT's C11 threads
+# implementation (libvcruntime.lib), whose thrd_t/mtx_t layout differs on ARM64.
+REAL=/opt/homebrew/bin/lld-link
+SELF_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+ZLIB_LIBDIR="${MESA_ZLIB_LIBDIR:-$SELF_DIR/zlib-obj}"
+deferred=()
+kept=()
+link=0
+for a in "$@"; do
+  case "$a" in
+    /OUT:*|/out:*|/DLL|/dll) link=1; kept+=("$a");;
+    libcmt.lib|LIBCMT.lib|libcmt.Lib|libvcruntime.lib|LIBVCRUNTIME.lib|libvcruntime.Lib|libucrt.lib|LIBUCRT.lib|libucrt.Lib) deferred+=("$a");;
+    *) kept+=("$a");;
+  esac
+done
+if [ $link -eq 1 ]; then
+  exec "$REAL" "${kept[@]}" "${deferred[@]}" "/libpath:$ZLIB_LIBDIR" zlib.lib
+fi
+exec "$REAL" "$@"

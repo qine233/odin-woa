@@ -1,0 +1,9 @@
+{
+    "file_format_version": "1.0.0",
+    "ICD": {
+        "library_path": ".\\q2qa660vk_arm64.dll",
+        "api_version": "1.1.0",
+        "library_arch": "64",
+        "is_portability_driver": false
+    }
+}

@@ -1,0 +1,502 @@
+// d3d11probe - FL11_0 / SM5 rendering verification on the TopazGpuW (Adreno 660) UMD.
+// Creates a D3D11 FL11_0 device through our D3D11 DDI (TOPAZ_D3D11=1), compiles vs_5_0/ps_5_0
+// shaders with d3dcompiler, draws full-screen triangles (SV_VertexID, VB+input layout with
+// interpolation, constant buffer, texture+sampler), copies the 64x64 RTV to a staging texture
+// and verifies the pixel colors.  Also checks that unsupported D3D11 stages (compute/GS)
+// fail cleanly without crashing.
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi.h>
+#include <d3dcompiler.h>
+#include <stdio.h>
+#include <string.h>
+
+static int g_pass = 0, g_fail = 0;
+
+static void print_addr(void *a)
+{
+    HMODULE m = nullptr;
+    char name[MAX_PATH] = "?";
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)a, &m)) {
+        GetModuleFileNameA(m, name, sizeof(name));
+    }
+    const char *base = strrchr(name, '\\');
+    printf("  %s+0x%llx\n", base ? base + 1 : name, (unsigned long long)((char *)a - (char *)m));
+}
+
+static LONG WINAPI crash_handler(EXCEPTION_POINTERS *ep)
+{
+    printf("EXCEPTION %08lx at", (unsigned long)ep->ExceptionRecord->ExceptionCode);
+    print_addr(ep->ExceptionRecord->ExceptionAddress);
+    if (ep->ExceptionRecord->NumberParameters >= 2) {
+        printf("  access %llu addr %llx\n", (unsigned long long)ep->ExceptionRecord->ExceptionInformation[0],
+               (unsigned long long)ep->ExceptionRecord->ExceptionInformation[1]);
+    }
+    CONTEXT c = *ep->ContextRecord;
+    for (int i = 0; i < 48 && c.Pc; i++) {
+        print_addr((void *)c.Pc);
+        DWORD64 image = 0;
+        PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(c.Pc, &image, nullptr);
+        if (!f) {
+            c.Pc = c.Lr;
+            c.Lr = 0;
+            continue;
+        }
+        void *handler_data;
+        DWORD64 frame;
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, c.Pc, f, &c, &handler_data, &frame, nullptr);
+    }
+    fflush(stdout);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static ID3DBlob *compile_hlsl(const char *src, const char *entry, const char *profile)
+{
+    ID3DBlob *blob = nullptr, *err = nullptr;
+    HRESULT hr = D3DCompile(src, strlen(src), "d3d11probe.hlsl", nullptr, nullptr, entry, profile, 0, 0,
+                            &blob, &err);
+    printf("    D3DCompile(%s/%s) hr=%08lx size=%zu\n", entry, profile, (unsigned long)hr,
+           blob ? blob->GetBufferSize() : 0);
+    if (FAILED(hr) && err) {
+        printf("      %.*s\n", (int)err->GetBufferSize(), (const char *)err->GetBufferPointer());
+    }
+    if (err) err->Release();
+    if (FAILED(hr)) {
+        if (blob) blob->Release();
+        return nullptr;
+    }
+    return blob;
+}
+
+struct Target {
+    ID3D11Texture2D *rt = nullptr;
+    ID3D11RenderTargetView *rtv = nullptr;
+    ID3D11Texture2D *staging = nullptr;
+};
+
+static bool create_target(ID3D11Device *dev, Target *t)
+{
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = 64;
+    td.Height = 64;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    HRESULT hr = dev->CreateTexture2D(&td, nullptr, &t->rt);
+    printf("  CreateTexture2D(RT): hr=%08lx\n", (unsigned long)hr);
+    if (FAILED(hr)) return false;
+    hr = dev->CreateRenderTargetView(t->rt, nullptr, &t->rtv);
+    printf("  CreateRenderTargetView: hr=%08lx\n", (unsigned long)hr);
+    if (FAILED(hr)) return false;
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    hr = dev->CreateTexture2D(&td, nullptr, &t->staging);
+    printf("  CreateTexture2D(staging): hr=%08lx\n", (unsigned long)hr);
+    return SUCCEEDED(hr);
+}
+
+static bool read_pixels(ID3D11DeviceContext *ctx, Target *t, unsigned *p00, unsigned *pmid, unsigned *p63)
+{
+    ctx->CopyResource(t->staging, t->rt);
+    ctx->Flush();
+    D3D11_MAPPED_SUBRESOURCE m = {};
+    HRESULT hr = ctx->Map(t->staging, 0, D3D11_MAP_READ, 0, &m);
+    if (FAILED(hr)) {
+        printf("  Map(staging) hr=%08lx\n", (unsigned long)hr);
+        return false;
+    }
+    *p00 = *(unsigned *)m.pData;
+    *pmid = *(unsigned *)((char *)m.pData + 32 * m.RowPitch + 32 * 4);
+    *p63 = *(unsigned *)((char *)m.pData + 63 * m.RowPitch + 63 * 4);
+    ctx->Unmap(t->staging, 0);
+    return true;
+}
+
+static bool near_rgba(unsigned px, int r, int g, int b, int a, int tol)
+{
+    int gr = px & 0xff, gg = (px >> 8) & 0xff, gb = (px >> 16) & 0xff, ga = (px >> 24) & 0xff;
+    return abs(gr - r) <= tol && abs(gg - g) <= tol && abs(gb - b) <= tol && abs(ga - a) <= tol;
+}
+
+static void report_pixel(const char *name, unsigned px, bool ok)
+{
+    printf("    %s: pixel=%08x (R=%u G=%u B=%u A=%u) -> %s\n", name, px, px & 0xff, (px >> 8) & 0xff,
+           (px >> 16) & 0xff, (px >> 24) & 0xff, ok ? "OK" : "MISMATCH");
+}
+
+static const char HLSL_SVID[] =
+    "float4 vs(uint id : SV_VertexID) : SV_Position {\n"
+    "  float2 p = float2((id << 1) & 2, id & 2);\n"
+    "  return float4(p * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);\n"
+    "}\n"
+    "float4 ps() : SV_Target { return float4(1.0, 0.5, 0.25, 1.0); }\n";
+
+static const char HLSL_VB_IL[] =
+    "struct VSIn { float3 pos : POSITION; float4 col : COLOR0; };\n"
+    "struct PSIn { float4 pos : SV_Position; float4 col : COLOR0; };\n"
+    "PSIn vs(VSIn i) { PSIn o; o.pos = float4(i.pos, 1.0); o.col = i.col; return o; }\n"
+    "float4 ps(PSIn i) : SV_Target { return i.col; }\n";
+
+static const char HLSL_CB[] =
+    "cbuffer Params : register(b0) { float4 tint; };\n"
+    "float4 vs(uint id : SV_VertexID) : SV_Position {\n"
+    "  float2 p = float2((id << 1) & 2, id & 2);\n"
+    "  return float4(p * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);\n"
+    "}\n"
+    "float4 ps() : SV_Target { return tint * float4(1.0, 0.5, 0.25, 1.0); }\n";
+
+static const char HLSL_TEX[] =
+    "Texture2D tex : register(t0);\n"
+    "SamplerState smp : register(s0);\n"
+    "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+    "PSIn vs(uint id : SV_VertexID) {\n"
+    "  float2 p = float2((id << 1) & 2, id & 2);\n"
+    "  PSIn o;\n"
+    "  o.pos = float4(p * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);\n"
+    "  o.uv = p;\n"
+    "  return o;\n"
+    "}\n"
+    "float4 ps(PSIn i) : SV_Target { return tex.Sample(smp, i.uv); }\n";
+
+static const char HLSL_CS[] = "[numthreads(1,1,1)] void cs() { }\n";
+
+static const char HLSL_GS[] =
+    "struct GSO { float4 pos : SV_Position; };\n"
+    "[maxvertexcount(1)]\n"
+    "void gs(point GSO input[1], inout PointStream<GSO> o) { o.Append(input[0]); }\n";
+
+static void bind_fullscreen(ID3D11DeviceContext *ctx)
+{
+    D3D11_VIEWPORT vp = { 0, 0, 64, 64, 0, 1 };
+    ctx->RSSetViewports(1, &vp);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+}
+
+int main(void)
+{
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    SetEnvironmentVariableA("TOPAZGPU_ENABLE", "1");
+    printf("==== d3d11probe start ====\n");
+    printf("TOPAZ_D3D11=%s\n", getenv("TOPAZ_D3D11") ? getenv("TOPAZ_D3D11") : "(unset)");
+    AddVectoredExceptionHandler(1, crash_handler);
+
+    IDXGIFactory1 *factory = nullptr;
+    IDXGIAdapter1 *adapter = nullptr, *pick = nullptr;
+    DXGI_ADAPTER_DESC1 desc;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void **)&factory))) {
+        printf("CreateDXGIFactory1 failed\n");
+        return 1;
+    }
+    for (UINT i = 0; factory->EnumAdapters1(i, &adapter) == S_OK; i++) {
+        adapter->GetDesc1(&desc);
+        if (!pick && wcsstr(desc.Description, L"Adreno")) {
+            pick = adapter;
+        } else {
+            adapter->Release();
+        }
+    }
+    factory->Release();
+    if (!pick) {
+        printf("Adreno adapter not found\n");
+        return 2;
+    }
+    printf("adapter selected\n");
+
+    const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_0 };
+    ID3D11Device *dev = nullptr;
+    ID3D11DeviceContext *ctx = nullptr;
+    D3D_FEATURE_LEVEL got = (D3D_FEATURE_LEVEL)0;
+    HRESULT hr = D3D11CreateDevice(pick, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, fls, 1, D3D11_SDK_VERSION,
+                                   &dev, &got, &ctx);
+    printf("D3D11CreateDevice(11_0): hr=%08lx got_fl=0x%x\n", (unsigned long)hr, (unsigned)got);
+    if (FAILED(hr)) {
+        printf("RESULT: FAIL device create\n");
+        return 3;
+    }
+
+    Target t;
+    if (!create_target(dev, &t)) {
+        printf("RESULT: FAIL target create\n");
+        return 4;
+    }
+    D3D11_RASTERIZER_DESC rd = {};
+    rd.FillMode = D3D11_FILL_SOLID;
+    rd.CullMode = D3D11_CULL_NONE;
+    rd.DepthClipEnable = TRUE;
+    ID3D11RasterizerState *rs = nullptr;
+    hr = dev->CreateRasterizerState(&rd, &rs);
+    printf("CreateRasterizerState: hr=%08lx\n", (unsigned long)hr);
+    if (SUCCEEDED(hr)) ctx->RSSetState(rs);
+    D3D11_DEPTH_STENCIL_DESC dsd = {};
+    dsd.DepthEnable = FALSE;
+    dsd.DepthFunc = D3D11_COMPARISON_ALWAYS;
+    dsd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    dsd.StencilEnable = FALSE;
+    dsd.StencilReadMask = dsd.StencilWriteMask = 0xff;
+    dsd.FrontFace.StencilFunc = dsd.BackFace.StencilFunc = D3D11_COMPARISON_ALWAYS;
+    dsd.FrontFace.StencilPassOp = dsd.FrontFace.StencilFailOp = dsd.FrontFace.StencilDepthFailOp = D3D11_STENCIL_OP_KEEP;
+    dsd.BackFace = dsd.FrontFace;
+    ID3D11DepthStencilState *dss = nullptr;
+    hr = dev->CreateDepthStencilState(&dsd, &dss);
+    printf("CreateDepthStencilState: hr=%08lx\n", (unsigned long)hr);
+    if (SUCCEEDED(hr)) ctx->OMSetDepthStencilState(dss, 0);
+    ctx->OMSetRenderTargets(1, &t.rtv, nullptr);
+    bind_fullscreen(ctx);
+
+    const float black[4] = { 0, 0, 0, 1 };
+
+    // ---- T1: vs_5_0 SV_VertexID + ps_5_0 constant ----
+    printf("-- T1 svid_vs5_ps5 --\n");
+    {
+        bool ok = false;
+        ID3DBlob *vsb = compile_hlsl(HLSL_SVID, "vs", "vs_5_0");
+        ID3DBlob *psb = compile_hlsl(HLSL_SVID, "ps", "ps_5_0");
+        if (vsb && psb) {
+            ID3D11VertexShader *vs = nullptr;
+            ID3D11PixelShader *ps = nullptr;
+            hr = dev->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, &vs);
+            printf("    CreateVertexShader(vs_5_0) hr=%08lx vs=%p\n", (unsigned long)hr, (void *)vs);
+            HRESULT hr2 = dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, &ps);
+            printf("    CreatePixelShader(ps_5_0) hr=%08lx ps=%p\n", (unsigned long)hr2, (void *)ps);
+            if (SUCCEEDED(hr) && SUCCEEDED(hr2)) {
+                float clear[4] = { 0, 0, 0, 1 };
+                ctx->ClearRenderTargetView(t.rtv, clear);
+                ctx->IASetInputLayout(nullptr);
+                ctx->VSSetShader(vs, nullptr, 0);
+                ctx->PSSetShader(ps, nullptr, 0);
+                ctx->Draw(3, 0);
+                unsigned p00 = 0, pmid = 0, p63 = 0;
+                if (read_pixels(ctx, &t, &p00, &pmid, &p63)) {
+                    bool k1 = near_rgba(p00, 255, 128, 64, 255, 2);
+                    bool k2 = near_rgba(pmid, 255, 128, 64, 255, 2);
+                    bool k3 = near_rgba(p63, 255, 128, 64, 255, 2);
+                    report_pixel("p00", p00, k1);
+                    report_pixel("pmid", pmid, k2);
+                    report_pixel("p63", p63, k3);
+                    ok = k1 && k2 && k3;
+                }
+            }
+            if (vs) vs->Release();
+            if (ps) ps->Release();
+        }
+        printf("  T1 -> %s\n", ok ? "PASS" : "FAIL");
+        if (ok) g_pass++; else g_fail++;
+        if (vsb) vsb->Release();
+        if (psb) psb->Release();
+    }
+
+    // ---- T2: vs_5_0/ps_5_0 with vertex buffer + input layout + interpolated color ----
+    printf("-- T2 vb_inputlayout_interp --\n");
+    {
+        bool ok = false;
+        ID3DBlob *vsb = compile_hlsl(HLSL_VB_IL, "vs", "vs_5_0");
+        ID3DBlob *psb = compile_hlsl(HLSL_VB_IL, "ps", "ps_5_0");
+        if (vsb && psb) {
+            ID3D11VertexShader *vs = nullptr;
+            ID3D11PixelShader *ps = nullptr;
+            ID3D11InputLayout *il = nullptr;
+            ID3D11Buffer *vb = nullptr;
+            HRESULT h1 = dev->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, &vs);
+            HRESULT h2 = dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, &ps);
+            D3D11_INPUT_ELEMENT_DESC ie[2] = {
+                { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+                { "COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+            };
+            HRESULT h3 = dev->CreateInputLayout(ie, 2, vsb->GetBufferPointer(), vsb->GetBufferSize(), &il);
+            struct Vtx { float x, y, z, r, g, b, a; };
+            Vtx verts[3] = {
+                { -1.0f, -1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f },
+                {  3.0f, -1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f },
+                { -1.0f,  3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f },
+            };
+            D3D11_BUFFER_DESC bd = {};
+            bd.ByteWidth = sizeof(verts);
+            bd.Usage = D3D11_USAGE_DEFAULT;
+            bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+            D3D11_SUBRESOURCE_DATA init = { verts, 0, 0 };
+            HRESULT h4 = dev->CreateBuffer(&bd, &init, &vb);
+            printf("    CreateVertexShader=%08lx CreatePixelShader=%08lx CreateInputLayout=%08lx CreateBuffer(VB)=%08lx\n",
+                   (unsigned long)h1, (unsigned long)h2, (unsigned long)h3, (unsigned long)h4);
+            printf("    vs=%p ps=%p il=%p vb=%p\n", (void *)vs, (void *)ps, (void *)il, (void *)vb);
+            if (SUCCEEDED(h1) && SUCCEEDED(h2) && SUCCEEDED(h3) && SUCCEEDED(h4)) {
+                ctx->ClearRenderTargetView(t.rtv, black);
+                UINT stride = sizeof(Vtx), offset = 0;
+                ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+                ctx->IASetInputLayout(il);
+                ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                ctx->VSSetShader(vs, nullptr, 0);
+                ctx->PSSetShader(ps, nullptr, 0);
+                ctx->Draw(3, 0);
+                unsigned p00 = 0, pmid = 0, p63 = 0;
+                if (read_pixels(ctx, &t, &p00, &pmid, &p63)) {
+                    bool k1 = near_rgba(p00, 128, 1, 127, 255, 4);
+                    bool k2 = near_rgba(pmid, 128, 65, 63, 255, 4);
+                    bool k3 = near_rgba(p63, 128, 127, 1, 255, 4);
+                    report_pixel("p00(exp 128,1,127,255)", p00, k1);
+                    report_pixel("pmid(exp 128,65,63,255)", pmid, k2);
+                    report_pixel("p63(exp 128,127,1,255)", p63, k3);
+                    ok = k1 && k2 && k3;
+                }
+            }
+            if (vs) vs->Release();
+            if (ps) ps->Release();
+            if (il) il->Release();
+            if (vb) vb->Release();
+        }
+        printf("  T2 -> %s\n", ok ? "PASS" : "FAIL");
+        if (ok) g_pass++; else g_fail++;
+        if (vsb) vsb->Release();
+        if (psb) psb->Release();
+    }
+
+    // ---- T3: vs_5_0/ps_5_0 with constant buffer ----
+    printf("-- T3 cbuffer --\n");
+    {
+        bool ok = false;
+        ID3DBlob *vsb = compile_hlsl(HLSL_CB, "vs", "vs_5_0");
+        ID3DBlob *psb = compile_hlsl(HLSL_CB, "ps", "ps_5_0");
+        if (vsb && psb) {
+            ID3D11VertexShader *vs = nullptr;
+            ID3D11PixelShader *ps = nullptr;
+            ID3D11Buffer *cb = nullptr;
+            HRESULT h1 = dev->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, &vs);
+            HRESULT h2 = dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, &ps);
+            float cbdata[4] = { 0.5f, 1.0f, 1.0f, 1.0f };
+            D3D11_BUFFER_DESC cbd = {};
+            cbd.ByteWidth = sizeof(cbdata);
+            cbd.Usage = D3D11_USAGE_DEFAULT;
+            cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            D3D11_SUBRESOURCE_DATA cinit = { cbdata, 0, 0 };
+            HRESULT h3 = dev->CreateBuffer(&cbd, &cinit, &cb);
+            printf("    CreateVertexShader=%08lx CreatePixelShader=%08lx CreateBuffer(CB)=%08lx cb=%p\n",
+                   (unsigned long)h1, (unsigned long)h2, (unsigned long)h3, (void *)cb);
+            if (SUCCEEDED(h1) && SUCCEEDED(h2) && SUCCEEDED(h3)) {
+                ctx->ClearRenderTargetView(t.rtv, black);
+                ctx->IASetInputLayout(nullptr);
+                ctx->PSSetConstantBuffers(0, 1, &cb);
+                ctx->VSSetShader(vs, nullptr, 0);
+                ctx->PSSetShader(ps, nullptr, 0);
+                ctx->Draw(3, 0);
+                unsigned p00 = 0, pmid = 0, p63 = 0;
+                if (read_pixels(ctx, &t, &p00, &pmid, &p63)) {
+                    bool k1 = near_rgba(p00, 128, 128, 64, 255, 2);
+                    bool k2 = near_rgba(pmid, 128, 128, 64, 255, 2);
+                    bool k3 = near_rgba(p63, 128, 128, 64, 255, 2);
+                    report_pixel("p00(exp 128,128,64,255)", p00, k1);
+                    report_pixel("pmid(exp 128,128,64,255)", pmid, k2);
+                    report_pixel("p63(exp 128,128,64,255)", p63, k3);
+                    ok = k1 && k2 && k3;
+                }
+            }
+            if (vs) vs->Release();
+            if (ps) ps->Release();
+            if (cb) cb->Release();
+        }
+        printf("  T3 -> %s\n", ok ? "PASS" : "FAIL");
+        if (ok) g_pass++; else g_fail++;
+        if (vsb) vsb->Release();
+        if (psb) psb->Release();
+    }
+
+    // ---- T4: vs_5_0/ps_5_0 with texture SRV + sampler ----
+    printf("-- T4 texture_sampler --\n");
+    {
+        bool ok = false;
+        ID3DBlob *vsb = compile_hlsl(HLSL_TEX, "vs", "vs_5_0");
+        ID3DBlob *psb = compile_hlsl(HLSL_TEX, "ps", "ps_5_0");
+        if (vsb && psb) {
+            ID3D11VertexShader *vs = nullptr;
+            ID3D11PixelShader *ps = nullptr;
+            ID3D11Texture2D *tex = nullptr;
+            ID3D11ShaderResourceView *srv = nullptr;
+            ID3D11SamplerState *smp = nullptr;
+            HRESULT h1 = dev->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, &vs);
+            HRESULT h2 = dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, &ps);
+            unsigned texels[4] = { 0xffbf8040, 0xffbf8040, 0xffbf8040, 0xffbf8040 };
+            D3D11_TEXTURE2D_DESC td = {};
+            td.Width = 2;
+            td.Height = 2;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA tinit = { texels, 2 * 4, 0 };
+            HRESULT h3 = dev->CreateTexture2D(&td, &tinit, &tex);
+            HRESULT h4 = SUCCEEDED(h3) ? dev->CreateShaderResourceView(tex, nullptr, &srv) : E_FAIL;
+            D3D11_SAMPLER_DESC sd = {};
+            sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+            sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+            sd.MaxAnisotropy = 1;
+            sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+            sd.MaxLOD = D3D11_FLOAT32_MAX;
+            HRESULT h5 = dev->CreateSamplerState(&sd, &smp);
+            printf("    vs=%08lx ps=%08lx tex=%08lx srv=%08lx smp=%08lx\n",
+                   (unsigned long)h1, (unsigned long)h2, (unsigned long)h3, (unsigned long)h4, (unsigned long)h5);
+            printf("    vs=%p ps=%p tex=%p srv=%p smp=%p\n", (void *)vs, (void *)ps, (void *)tex, (void *)srv, (void *)smp);
+            if (SUCCEEDED(h1) && SUCCEEDED(h2) && SUCCEEDED(h3) && SUCCEEDED(h4) && SUCCEEDED(h5)) {
+                ctx->ClearRenderTargetView(t.rtv, black);
+                ctx->IASetInputLayout(nullptr);
+                ctx->PSSetShaderResources(0, 1, &srv);
+                ctx->PSSetSamplers(0, 1, &smp);
+                ctx->VSSetShader(vs, nullptr, 0);
+                ctx->PSSetShader(ps, nullptr, 0);
+                ctx->Draw(3, 0);
+                unsigned p00 = 0, pmid = 0, p63 = 0;
+                if (read_pixels(ctx, &t, &p00, &pmid, &p63)) {
+                    bool k1 = near_rgba(p00, 64, 128, 191, 255, 2);
+                    bool k2 = near_rgba(pmid, 64, 128, 191, 255, 2);
+                    bool k3 = near_rgba(p63, 64, 128, 191, 255, 2);
+                    report_pixel("p00(exp 64,128,191,255)", p00, k1);
+                    report_pixel("pmid(exp 64,128,191,255)", pmid, k2);
+                    report_pixel("p63(exp 64,128,191,255)", p63, k3);
+                    ok = k1 && k2 && k3;
+                }
+            }
+            if (vs) vs->Release();
+            if (ps) ps->Release();
+            if (tex) tex->Release();
+            if (srv) srv->Release();
+            if (smp) smp->Release();
+        }
+        printf("  T4 -> %s\n", ok ? "PASS" : "FAIL");
+        if (ok) g_pass++; else g_fail++;
+        if (vsb) vsb->Release();
+        if (psb) psb->Release();
+    }
+
+    // ---- Negative/robustness: unsupported stages fail cleanly, no crash ----
+    printf("-- negative stages --\n");
+    {
+        ID3DBlob *csb = compile_hlsl(HLSL_CS, "cs", "cs_5_0");
+        if (csb) {
+            ID3D11ComputeShader *cs = nullptr;
+            hr = dev->CreateComputeShader(csb->GetBufferPointer(), csb->GetBufferSize(), nullptr, &cs);
+            printf("    CreateComputeShader hr=%08lx cs=%p (expect clean failure)\n", (unsigned long)hr, (void *)cs);
+            if (cs) cs->Release();
+            csb->Release();
+        }
+        ID3DBlob *gsb = compile_hlsl(HLSL_GS, "gs", "gs_5_0");
+        if (gsb) {
+            ID3D11GeometryShader *gs = nullptr;
+            hr = dev->CreateGeometryShader(gsb->GetBufferPointer(), gsb->GetBufferSize(), nullptr, &gs);
+            printf("    CreateGeometryShader hr=%08lx gs=%p (expect clean failure)\n", (unsigned long)hr, (void *)gs);
+            if (gs) gs->Release();
+            gsb->Release();
+        }
+        ID3D11DeviceContext *dc = nullptr;
+        hr = dev->CreateDeferredContext(0, &dc);
+        printf("    CreateDeferredContext(0) hr=%08lx dc=%p\n", (unsigned long)hr, (void *)dc);
+        if (dc) dc->Release();
+    }
+
+    printf("==== d3d11probe done: pass=%d fail=%d ====\n", g_pass, g_fail);
+    printf("RESULT: %s\n", g_fail == 0 ? "PASS" : "FAIL");
+    return g_fail == 0 ? 0 : 7;
+}

@@ -301,13 +301,34 @@ static int fmt_str(char *p, const char *s) {
     return n;
 }
 
+static PIRP pop_pending_read_irp_locked(ODIN_TOUCH_EXT *ext) {
+    PIRP candidate = ext->PendingReadIrp;
+    if (candidate != NULL && IoSetCancelRoutine(candidate, NULL) != NULL) {
+        ext->PendingReadIrp = NULL;
+        return candidate;
+    }
+    return NULL;
+}
+
+static VOID OdinCancelReadIrp(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    IoReleaseCancelSpinLock(Irp->CancelIrql);
+    PHID_DEVICE_EXTENSION hidExt = (PHID_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
+    ODIN_TOUCH_EXT *ext = (ODIN_TOUCH_EXT *)hidExt->MiniDeviceExtension;
+    KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->Lock);
+    if (ext->PendingReadIrp == Irp) {
+        ext->PendingReadIrp = NULL;
+    }
+    KeReleaseSpinLock(&ext->Lock, irql);
+    Irp->IoStatus.Status = STATUS_CANCELLED;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+}
+
 static void submit_report_raw(ODIN_TOUCH_EXT *ext, const void *buf, ULONG len) {
     PIRP irp = NULL;
     KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->Lock);
-    if (ext->PendingReadIrp != NULL) {
-        irp = ext->PendingReadIrp;
-        ext->PendingReadIrp = NULL;
-    } else if (len <= sizeof(ext->QueuedReport)) {
+    irp = pop_pending_read_irp_locked(ext);
+    if (irp == NULL && len <= sizeof(ext->QueuedReport)) {
         my_memcpy(ext->QueuedReport, buf, len);
         ext->QueuedReportLen = len;
         ext->HasQueuedReport = TRUE;
@@ -665,6 +686,15 @@ static NTSTATUS OdinPnp(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
             }
         }
     } else if (sp->MinorFunction == IRP_MN_REMOVE_DEVICE || sp->MinorFunction == IRP_MN_STOP_DEVICE || sp->MinorFunction == IRP_MN_SURPRISE_REMOVAL) {
+        PIRP pending = NULL;
+        KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->Lock);
+        pending = pop_pending_read_irp_locked(ext);
+        KeReleaseSpinLock(&ext->Lock, irql);
+        if (pending != NULL) {
+            pending->IoStatus.Status = STATUS_CANCELLED;
+            pending->IoStatus.Information = 0;
+            IoCompleteRequest(pending, IO_NO_INCREMENT);
+        }
         ext->StopThread = TRUE;
         if (ext->ThreadObj != NULL) {
             KeWaitForSingleObject(ext->ThreadObj, Executive, KernelMode, FALSE, NULL);
@@ -760,6 +790,12 @@ static NTSTATUS OdinInternalIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
                 break;
             }
             if (ext->PendingReadIrp == NULL) {
+                IoSetCancelRoutine(Irp, OdinCancelReadIrp);
+                if (Irp->Cancel && IoSetCancelRoutine(Irp, NULL) != NULL) {
+                    KeReleaseSpinLock(&ext->Lock, irql);
+                    status = STATUS_CANCELLED;
+                    break;
+                }
                 IoMarkIrpPending(Irp);
                 ext->PendingReadIrp = Irp;
                 KeReleaseSpinLock(&ext->Lock, irql);

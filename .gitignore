@@ -49,3 +49,37 @@ win11-work/hive-edit/*
 *.7z
 *.log
 .DS_Store
+
+
+# Local staging, logs, registry hives, firmware, signing material and big work trees
+/cfgstage/
+/winreg/
+/logs/
+/fw/
+/certs/
+/pki/
+/payload/
+/win25-work/
+/kmd/wds/
+
+# Generated disassembly, local binaries, temporary files and legacy shutdown cmds
+/analysis/*.dis
+/analysis/*.dis.err
+/tools/clrvals
+/tools/hiveset
+*.obj.tmp
+/tools/OdinGpuProbe.cmd
+/tools/OdinLab2.cmd
+/tools/OdinAutoReport.cmd
+
+# Mesa build trees, virtualenv, zlib objects, logs and backups
+/mesa-build/venv/
+/mesa-build/build-*/
+/mesa-build/zlib-obj/
+/mesa-build/*.log
+/mesa-build/*.bak*
+/mesa-build/bin19/lld-link.bak
+/mesa-build/bin/link.exe
+
+# Firmware data arrays generated from vendor/USER blobs (run tools/gen_kmd_firmware.py)
+/kmd/q2qa660/fw_*.inc

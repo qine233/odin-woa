@@ -1,0 +1,151 @@
+; q2qa660gpu.inf - own WDDM driver for the Adreno 660 of the Samsung Galaxy Z Fold3 (q2q), with the Mesa user-mode drivers.
+; Built by scripts/build_q2q_driverpack.py. It installs what was put on the phone by hand until 2026-11-27:
+;   kernel driver Q2qA660Pnp (wddm136port) + its service, the start guard service Q2qGpuBaseline (port), the zap firmware and its approval
+;   token, the D3D10/11 user-mode drivers (ARM64X set + x86), Vulkan and OpenGL ICDs, the adapter registry values and the
+;   TOPAZ_* environment values.
+; Portable pair (docs/clean-install.md section 9): the miniport, the guard and the payload live in the driver store; the journal
+; folder and the payload folder reach the miniport through its Parameters key. No folder name is fixed in this package.
+[Version]
+Signature   = "$Windows NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %Provider%
+DriverVer   = 11/27/2026,1.0.136.0
+CatalogFile = q2qa660gpu.cat
+PnpLockDown = 1
+
+[DestinationDirs]
+Q2Q.Store    = 13
+Q2Q.Sys32    = 11
+Q2Q.Wow      = 10,SysWOW64
+Q2Q.Gate     = 24,topaz
+Q2Q.Env      = 16419,topaz
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+Q2qA660Pnp.sys = 1
+Q2qGpuBaseline.exe = 1
+a660_zap.elf = 1
+approval.bin = 1
+q2qa660gl.dll = 1
+q2qa660gl_arm64.dll = 1
+q2qa660gl_arm64ec.dll = 1
+q2qa660umd.dll = 1
+q2qa660umd_arm64.dll = 1
+q2qa660umd_arm64ec.dll = 1
+q2qa660umd_x86.dll = 1
+q2qa660vk.dll = 1
+q2qa660vk.json = 1
+q2qa660vk_arm64.dll = 1
+q2qa660vk_arm64ec.dll = 1
+q2qa660vk_x86.dll = 1
+q2qa660vk_x86.json = 1
+q2qvulkan1_arm64.dll = 1
+q2qvulkan1_arm64ec.dll = 1
+umd.enable = 1
+umd.env = 1
+vulkan-1.dll = 1
+vulkan-1_x86.dll = 1
+
+[Manufacturer]
+%Provider% = Q2Q,NTarm64
+
+[Q2Q.NTarm64]
+%DeviceDesc% = Q2Q_Install, ACPI\QCOM1A36
+
+[Q2Q_Install]
+FeatureScore = F6
+CopyFiles    = Q2Q.Store, Q2Q.Sys32, Q2Q.Wow, Q2Q.Gate, Q2Q.Env
+AddReg       = Q2Q.SoftwareSettings, Q2Q.Global
+
+[Q2Q.Store]
+Q2qA660Pnp.sys
+Q2qGpuBaseline.exe
+a660_zap.elf
+approval.bin
+
+; The adapter values below name the user-mode drivers as the phone has them today: bare names, loaded from System32 / SysWOW64.
+[Q2Q.Sys32]
+q2qa660umd.dll
+q2qa660umd_arm64.dll
+q2qa660umd_arm64ec.dll
+q2qa660gl.dll
+q2qa660gl_arm64.dll
+q2qa660gl_arm64ec.dll
+q2qa660vk.dll
+q2qa660vk_arm64.dll
+q2qa660vk_arm64ec.dll
+q2qa660vk.json
+vulkan-1.dll,,,0x00000010
+q2qvulkan1_arm64.dll
+q2qvulkan1_arm64ec.dll
+
+[Q2Q.Wow]
+q2qa660umd_x86.dll
+q2qa660vk_x86.dll
+q2qa660vk_x86.json
+vulkan-1.dll,vulkan-1_x86.dll,,0x00000010
+
+[Q2Q.Gate]
+umd.enable
+
+[Q2Q.Env]
+umd.env
+
+[Q2Q.SoftwareSettings]
+HKR,, UserModeDriverName,    %REG_MULTI_SZ%, q2qa660umd.dll, q2qa660umd.dll, q2qa660umd.dll, q2qa660umd.dll
+HKR,, UserModeDriverNameWow, %REG_MULTI_SZ%, q2qa660umd_x86.dll, q2qa660umd_x86.dll, q2qa660umd_x86.dll, q2qa660umd_x86.dll
+HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, q2qa660umd
+HKR,, VgaCompatible, %REG_DWORD%, 0
+HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Adreno 660"
+HKR,, HardwareInformation.ChipType,      %REG_SZ%, "Adreno 660"
+HKR,, VulkanDriverName,    %REG_MULTI_SZ%, %11%\q2qa660vk.json
+HKR,, VulkanDriverNameWow, %REG_MULTI_SZ%, %10%\SysWOW64\q2qa660vk_x86.json
+HKR,, OpenGLDriverName, %REG_MULTI_SZ%, q2qa660gl.dll
+HKR,, OpenGLVersion,    %REG_DWORD%, 1
+HKR,, OpenGLFlags,      %REG_DWORD%, 1
+
+[Q2Q.Global]
+HKLM, SYSTEM\CurrentControlSet\Control\Session Manager\Environment, TOPAZ_SYNCMAP,  %REG_SZ%, "5"
+HKLM, SYSTEM\CurrentControlSet\Control\Session Manager\Environment, TOPAZ_UPDFLUSH, %REG_SZ%, "2"
+
+[Q2Q_Install.Services]
+AddService = Q2qA660Pnp, 0x00000002, Q2Q.Service
+AddService = Q2qGpuBaseline, 0x00000000, Q2Q.Guard
+
+[Q2Q.Service]
+DisplayName   = %DeviceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\Q2qA660Pnp.sys
+AddReg        = Q2Q.Service.Reg
+
+; EarlyAttempts: the kernel driver counts its own starts and refuses from the third one; Q2qGpuBaseline puts it back to 0 once the
+; desktop has been stable for two minutes. A fresh install starts at 0.
+[Q2Q.Service.Reg]
+HKR, Parameters, EarlyAttempts, %REG_DWORD_NOCLOBBER%, 0
+; wddm136port: locations of the journal and of a660_zap.elf / approval.bin (the miniport still checks size and SHA-256 of both)
+HKR, Parameters, JournalFolder, %REG_SZ%, "\SystemRoot\System32\LogFiles\Q2qGpu"
+HKR, Parameters, PayloadFolder, %REG_SZ%, "\??\%13%"
+; h4r6cv: the inner panel stays connected (dark) while folded, so Windows keeps its brightness slider and rotation lock
+HKR, Parameters, Q2qFoldKeep, %REG_DWORD_NOCLOBBER%, 1
+
+[Q2Q.Guard]
+DisplayName   = %GuardName%
+ServiceType   = 0x00000010
+StartType     = 2
+ErrorControl  = 1
+ServiceBinary = %13%\Q2qGpuBaseline.exe
+
+[Strings]
+Provider   = "q2q WOA project"
+DeviceDesc = "Adreno 660"
+GuardName  = "q2q Adreno start guard"
+DiskName   = "q2q Adreno 660 driver package"
+REG_SZ       = 0x00000000
+REG_MULTI_SZ = 0x00010000
+REG_DWORD    = 0x00010001
+REG_DWORD_NOCLOBBER = 0x00010003

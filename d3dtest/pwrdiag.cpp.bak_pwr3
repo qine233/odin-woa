@@ -1,0 +1,93 @@
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+extern "C" __declspec(dllimport) LONG WINAPI CallNtPowerInformation(
+    int InformationClass, PVOID InputBuffer, ULONG InputBufferLength,
+    PVOID OutputBuffer, ULONG OutputBufferLength);
+
+typedef struct {
+    ULONG Number;
+    ULONG MaxMhz;
+    ULONG CurrentMhz;
+    ULONG MhzLimit;
+    ULONG MaxIdleState;
+    ULONG CurrentIdleState;
+} MY_PPI;
+
+#define INFO_PROCESSOR 11
+
+static volatile LONG g_stop = 0;
+static DWORD WINAPI BurnThread(LPVOID p) {
+    volatile unsigned long long x = (unsigned long long)(ULONG_PTR)p + 1;
+    while (!g_stop) {
+        for (int i = 0; i < 100000; i++) x = x * 6364136223846793005ULL + 1442695040888963407ULL;
+    }
+    return (DWORD)(x & 0xffffffff);
+}
+
+static void DumpPPI(const char *tag) {
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    ULONG n = si.dwNumberOfProcessors;
+    if (n > 64) n = 64;
+    MY_PPI ppi[64];
+    ZeroMemory(ppi, sizeof(ppi));
+    LONG st = CallNtPowerInformation(INFO_PROCESSOR, NULL, 0, ppi, (ULONG)(sizeof(MY_PPI) * n));
+    printf("[%s] CallNtPowerInformation st=0x%08lx ncpu=%lu\n", tag, (unsigned long)st, (unsigned long)n);
+    for (ULONG i = 0; i < n; i++) {
+        printf("  cpu%lu: MaxMhz=%lu CurrentMhz=%lu MhzLimit=%lu MaxIdle=%lu CurIdle=%lu\n",
+               (unsigned long)ppi[i].Number, (unsigned long)ppi[i].MaxMhz,
+               (unsigned long)ppi[i].CurrentMhz, (unsigned long)ppi[i].MhzLimit,
+               (unsigned long)ppi[i].MaxIdleState, (unsigned long)ppi[i].CurrentIdleState);
+    }
+}
+
+static void QueryReg(const char *sub, const char *name) {
+    HKEY h; char buf[512]; DWORD sz = sizeof(buf), type = 0;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, sub, 0, KEY_READ, &h) == ERROR_SUCCESS) {
+        if (RegQueryValueExA(h, name, NULL, &type, (LPBYTE)buf, &sz) == ERROR_SUCCESS) {
+            if (type == REG_SZ) printf("  %s = %s\n", name, buf);
+            else if (type == REG_DWORD) printf("  %s = 0x%lx (%lu)\n", name, *(DWORD *)buf, *(DWORD *)buf);
+        }
+        RegCloseKey(h);
+    }
+}
+
+int main() {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    printf("=== pwrdiag start ncpu=%lu page=%lu\n", (unsigned long)si.dwNumberOfProcessors, (unsigned long)si.dwPageSize);
+    printf("--- registry CentralProcessor\\0\n");
+    QueryReg("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "Identifier");
+    QueryReg("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "ProcessorNameString");
+    QueryReg("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "~MHz");
+    QueryReg("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "VendorIdentifier");
+    QueryReg("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\1", "~MHz");
+    QueryReg("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\7", "~MHz");
+
+    DumpPPI("idle");
+
+    LARGE_INTEGER f, t0, t1;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t0);
+    volatile unsigned long long s = 0;
+    for (int i = 0; i < 30000000; i++) s += (unsigned long long)i * 3ULL;
+    QueryPerformanceCounter(&t1);
+    double ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart;
+    printf("--- single-thread 30M mul-add: %.2f ms (s=%llu)\n", ms, (unsigned long long)(s & 0xffff));
+
+    int nt = (int)si.dwNumberOfProcessors; if (nt > 8) nt = 8;
+    HANDLE th[8];
+    g_stop = 0;
+    for (int i = 0; i < nt; i++) th[i] = CreateThread(NULL, 0, BurnThread, (LPVOID)(ULONG_PTR)i, 0, NULL);
+    Sleep(1500);
+    DumpPPI("load-1.5s");
+    Sleep(2500);
+    DumpPPI("load-4s");
+    g_stop = 1;
+    WaitForMultipleObjects(nt, th, TRUE, 2000);
+    Sleep(500);
+    DumpPPI("after-idle");
+    printf("=== pwrdiag done\n");
+    return 0;
+}

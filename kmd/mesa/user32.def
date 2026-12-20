@@ -1,0 +1,16 @@
+LIBRARY user32.dll
+EXPORTS
+GetDC
+ReleaseDC
+RegisterClassW
+CreateWindowExW
+DefWindowProcW
+ShowWindow
+UpdateWindow
+PeekMessageW
+TranslateMessage
+DispatchMessageW
+DestroyWindow
+PostQuitMessage
+LoadCursorW
+GetClientRect
